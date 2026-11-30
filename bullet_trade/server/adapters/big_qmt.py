@@ -1936,18 +1936,110 @@ def _normalize_trade_day_value(value: Any) -> str:
     return text
 
 
+_MATCHED_SECURITY_KEY = object()
+
+
+def _canonical_tick_security(value: Any) -> str:
+    """将常见 A 股证券代码后缀归一化为统一大写标准串，供行情身份比对使用。
+
+    Args:
+        value: 原始证券代码（如 ``510050.SH`` 或 ``510050.XSHG``）。
+
+    Returns:
+        str: 归一化后的大写代码串；空值返回空串。
+    """
+
+    text = str(value or "").strip().upper()
+    if not text:
+        return ""
+    if text.endswith(".SH"):
+        return f"{text[:-3]}.XSHG"
+    if text.endswith(".SZ"):
+        return f"{text[:-3]}.XSHE"
+    if text.endswith(".BJ"):
+        return f"{text[:-3]}.XBJG"
+    return text
+
+
+def _assert_tick_security_consistent(
+    tick: Dict[str, Any], requested_security: Optional[str]
+) -> Optional[str]:
+    """核对单条 tick 自带证券身份之间以及与请求证券之间是否一致，禁止错券冒充。
+
+    Args:
+        tick: 原始 tick 字典。
+        requested_security: 本次请求的证券代码，可为 None。
+
+    Returns:
+        Optional[str]: 若 tick 自身携带有效证券身份则返回首个原始身份；否则返回 None。
+
+    Raises:
+        ValueError: tick 内部多个证券字段冲突，或与 ``requested_security`` 不一致时抛出。
+    """
+
+    observed_pairs = [
+        (key, str(tick.get(key)).strip())
+        for key in ("security", "sid", "code", "stock_code")
+        if tick.get(key) not in (None, "") and str(tick.get(key)).strip()
+    ]
+    if not observed_pairs:
+        return None
+    canonical_observed = {_canonical_tick_security(val) for _, val in observed_pairs}
+    if len(canonical_observed) > 1:
+        raise ValueError(
+            f"SECURITY_IDENTITY_MISMATCH: Big QMT 行情内部证券身份冲突: observed={dict(observed_pairs)}"
+        )
+    only_observed = next(iter(canonical_observed))
+    req_canon = _canonical_tick_security(requested_security)
+    if req_canon and only_observed != req_canon:
+        raise ValueError(
+            f"SECURITY_IDENTITY_MISMATCH: Big QMT 行情证券身份不匹配: requested={requested_security} observed={observed_pairs[0][1]}"
+        )
+    return observed_pairs[0][1]
+
+
 def _select_tick(value: Any, security: Optional[str]) -> Dict:
+    """从 Big QMT 返回结构中精确选取目标证券 tick，禁止在指定证券时回退到其他证券。
+
+    Args:
+        value: Big QMT helper 返回的原始字典。
+        security: 本次请求的目标证券代码；为 None 时允许取首条 tick。
+
+    Returns:
+        Dict: 命中目标证券（含 SH/XSHG 等合法别名）的 tick 字典；未命中时返回空字典。
+        若通过映射键精确命中，附带 ``_matched_security_key`` 供后续规范化证明身份来源。
+    """
+
     if value is None:
         return {}
     if isinstance(value, dict):
         if "ticks" in value and isinstance(value["ticks"], dict):
             ticks = value["ticks"]
-            if security and isinstance(ticks.get(security), dict):
-                return dict(ticks[security])
+            if security:
+                if isinstance(ticks.get(security), dict):
+                    selected = dict(ticks[security])
+                    selected[_MATCHED_SECURITY_KEY] = str(security)
+                    return selected
+                target_canon = _canonical_tick_security(security)
+                for key, item in ticks.items():
+                    if isinstance(item, dict) and _canonical_tick_security(key) == target_canon:
+                        selected = dict(item)
+                        selected[_MATCHED_SECURITY_KEY] = str(key)
+                        return selected
+                return {}
             first = next((item for item in ticks.values() if isinstance(item, dict)), None)
             return dict(first or {})
-        if security and isinstance(value.get(security), dict):
-            return dict(value[security])
+        if security:
+            if isinstance(value.get(security), dict):
+                selected = dict(value[security])
+                selected[_MATCHED_SECURITY_KEY] = str(security)
+                return selected
+            target_canon = _canonical_tick_security(security)
+            for key, item in value.items():
+                if isinstance(item, dict) and _canonical_tick_security(key) == target_canon:
+                    selected = dict(item)
+                    selected[_MATCHED_SECURITY_KEY] = str(key)
+                    return selected
         if "value" in value and isinstance(value["value"], dict):
             return _select_tick(value["value"], security)
         return dict(value)
@@ -1977,19 +2069,33 @@ def _as_float(value: Any, default: float = 0.0) -> float:
 
 
 def _normalize_snapshot_tick(tick: Dict[str, Any], security: Optional[str]) -> Dict:
+    """规范化快照 tick，先校验证券身份一致性，禁止把其他证券行情改写成请求代码。
+
+    Args:
+        tick: 原始快照字典。
+        security: 请求的证券代码。
+
+    Returns:
+        Dict: 规范化后的快照字典；所有分支均剔除内部私有哨兵键以确保可 JSON/RPC 编码。
+
+    Raises:
+        ValueError: tick 自带证券身份冲突或与请求证券不一致时抛出。
+    """
+
     if not tick:
         return {}
+    matched_key = tick.get(_MATCHED_SECURITY_KEY)
+    observed = _assert_tick_security_consistent(tick, security)
+    resolved_sid = observed or matched_key
     last_price = _as_float_or_none(_first_present(tick, "last_price", "lastPrice", "price", "last"))
     if last_price is None:
-        return dict(tick)
-    sid = (
-        security
-        or tick.get("sid")
-        or tick.get("security")
-        or tick.get("code")
-        or tick.get("stock_code")
-        or ""
-    )
+        cleaned = dict(tick)
+        cleaned.pop(_MATCHED_SECURITY_KEY, None)
+        if resolved_sid:
+            cleaned.setdefault("sid", resolved_sid)
+        _preserve_live_observation_fields(cleaned, tick)
+        return cleaned
+    sid = resolved_sid or security or ""
     dt = _first_present(tick, "dt", "timetag", "datetime", "time")
     value = {"sid": sid, "last_price": last_price, "dt": dt}
     _preserve_live_observation_fields(value, tick)
@@ -1997,32 +2103,64 @@ def _normalize_snapshot_tick(tick: Dict[str, Any], security: Optional[str]) -> D
 
 
 def _normalize_live_current_tick(tick: Dict[str, Any], security: Optional[str] = None) -> Dict:
+    """规范化实时报价 tick，保留未知停牌状态且禁止为无身份平面报价伪造证券代码。
+
+    Args:
+        tick: 原始实时 tick 字典。
+        security: 请求的证券代码。
+
+    Returns:
+        Dict: 规范化后的实时快照字典；若原始帧缺少停牌字段与状态码则不擅自补 ``paused=False``；
+        若平面响应无自身身份字段且非映射键精确命中，则不擅自填入请求代码；
+        缺价提前返回前同样先解析已有停牌证据并剔除私有哨兵键。
+
+    Raises:
+        ValueError: tick 自带证券身份冲突或与请求证券不一致时抛出。
+    """
+
     if not tick:
         return {}
-    last_price = _as_float_or_none(_first_present(tick, "last_price", "lastPrice", "price", "last"))
-    if last_price is None:
-        return dict(tick)
+    matched_key = tick.get(_MATCHED_SECURITY_KEY)
+    observed = _assert_tick_security_consistent(tick, security)
+    resolved_security = observed or matched_key
     paused = tick.get("paused")
     if paused is None:
         open_int = _first_present(tick, "openInt", "stockStatus")
-        try:
-            paused = int(open_int) in (1, 17, 20)
-        except (TypeError, ValueError):
-            paused = False
+        if open_int is not None:
+            try:
+                paused = int(open_int) in (1, 17, 20)
+            except (TypeError, ValueError):
+                paused = None
+    last_price = _as_float_or_none(_first_present(tick, "last_price", "lastPrice", "price", "last"))
+    if last_price is None:
+        cleaned = dict(tick)
+        cleaned.pop(_MATCHED_SECURITY_KEY, None)
+        if resolved_security:
+            cleaned["security"] = resolved_security
+        if paused is not None:
+            cleaned["paused"] = bool(paused)
+        else:
+            cleaned.pop("paused", None)
+        _preserve_live_observation_fields(cleaned, tick)
+        return cleaned
     value = dict(tick)
-    value.update(
-        {
-            "security": security or tick.get("security") or tick.get("sid") or tick.get("code"),
-            "last_price": last_price,
-            "high_limit": _as_float(
-                _first_present(tick, "high_limit", "highLimit", "UpStopPrice", "up_stop_price")
-            ),
-            "low_limit": _as_float(
-                _first_present(tick, "low_limit", "lowLimit", "DownStopPrice", "down_stop_price")
-            ),
-            "paused": bool(paused),
-        }
-    )
+    value.pop(_MATCHED_SECURITY_KEY, None)
+    update_fields: Dict[str, Any] = {
+        "last_price": last_price,
+        "high_limit": _as_float(
+            _first_present(tick, "high_limit", "highLimit", "UpStopPrice", "up_stop_price")
+        ),
+        "low_limit": _as_float(
+            _first_present(tick, "low_limit", "lowLimit", "DownStopPrice", "down_stop_price")
+        ),
+    }
+    if resolved_security:
+        update_fields["security"] = resolved_security
+    if paused is not None:
+        update_fields["paused"] = bool(paused)
+    else:
+        value.pop("paused", None)
+    value.update(update_fields)
     _preserve_live_observation_fields(value, tick)
     return value
 

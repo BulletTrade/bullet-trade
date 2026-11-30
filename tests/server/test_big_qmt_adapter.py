@@ -1316,3 +1316,119 @@ def test_local_order_tags_never_cross_account_or_trade_day():
     assert "sub_account_id" not in adapter._apply_local_order_tag(current, account)
     assert "sub_account_id" not in adapter._apply_local_order_tag(old, router.get("other"))
     assert adapter._apply_local_order_tag(dict(old, sub_account_id="explicit"), account)["sub_account_id"] == "explicit"
+
+
+def test_select_and_normalize_live_tick_rejects_wrong_security_and_accepts_alias():
+    """验证 Big QMT 选券与规范化拒绝错券冒充、接受合法 SH/XSHG 别名。
+
+    Args:
+        无。
+
+    Returns:
+        None: 断言错券不落到目标证券，冲突身份抛 ValueError，合法别名正常通过。
+    """
+    from bullet_trade.server.adapters.big_qmt import (
+        _normalize_live_current_tick,
+        _select_tick,
+    )
+
+    wrong_payload = {
+        "ticks": {
+            "510300.XSHG": {
+                "sid": "510300.XSHG",
+                "last_price": 4.2,
+                "bid_price1": 4.19,
+                "ask_price1": 4.21,
+                "source": "big_qmt_full_tick",
+            }
+        }
+    }
+    assert _select_tick(wrong_payload, "510050.XSHG") == {}
+
+    alias_payload = {
+        "ticks": {
+            "510050.SH": {
+                "sid": "510050.SH",
+                "last_price": 2.9,
+                "bid_price1": 2.89,
+                "ask_price1": 2.91,
+                "source": "big_qmt_full_tick",
+            }
+        }
+    }
+    picked = _select_tick(alias_payload, "510050.XSHG")
+    normalized = _normalize_live_current_tick(picked, "510050.XSHG")
+    assert normalized["security"] == "510050.SH"
+    assert normalized["last_price"] == 2.9
+
+    with pytest.raises(ValueError, match="SECURITY_IDENTITY_MISMATCH"):
+        _normalize_live_current_tick(
+            {"sid": "510300.XSHG", "last_price": 4.2}, "510050.XSHG"
+        )
+    with pytest.raises(ValueError, match="SECURITY_IDENTITY_MISMATCH"):
+        _normalize_live_current_tick(
+            {"security": "510050.SH", "sid": "510300.SH", "last_price": 2.9}, "510050.XSHG"
+        )
+    # 平面无身份且缺停牌字段的报价：不得伪造 security 也不得补 paused=False
+    flat_no_id = _normalize_live_current_tick({"last_price": 4.0}, "510050.XSHG")
+    assert "security" not in flat_no_id
+    assert "paused" not in flat_no_id
+    # 映射键命中但缺停牌字段：保留键身份，但仍不得把未知停牌补成 False
+    keyed_no_paused = _normalize_live_current_tick(
+        _select_tick({"ticks": {"510050.SH": {"last_price": 4.0}}}, "510050.XSHG"),
+        "510050.XSHG",
+    )
+    assert keyed_no_paused["security"] == "510050.SH"
+    assert "paused" not in keyed_no_paused
+    # 原始平面响应伪造 _matched_security_key 字符串不得被信任
+    spoofed_flat = _normalize_live_current_tick(
+        _select_tick({"_matched_security_key": "510050.SH", "last_price": 4.0}, "510050.XSHG"),
+        "510050.XSHG",
+    )
+    assert "security" not in spoofed_flat
+    # 合法映射键命中但 last_price 暂缺时，两个规范化入口均剔除私有哨兵且可 RPC 编码，同时保留停牌语义
+    from bullet_trade.server.protocol import encode_message
+    from bullet_trade.server.adapters.big_qmt import _normalize_snapshot_tick
+
+    raw_missing_price_halted = {
+        "ticks": {
+            "510050.SH": {
+                "source": "big_qmt_full_tick",
+                "openInt": 17,
+                "source_time": "2026-11-30T14:50:00+08:00",
+                "query_completed_time": "2026-11-30T14:50:00+08:00",
+                "feed_health": {"status": "healthy"},
+            }
+        }
+    }
+    snap_missing_price = _normalize_snapshot_tick(
+        _select_tick(raw_missing_price_halted, "510050.XSHG"), "510050.XSHG"
+    )
+    live_missing_price_halted = _normalize_live_current_tick(
+        _select_tick(raw_missing_price_halted, "510050.XSHG"), "510050.XSHG"
+    )
+    assert encode_message(snap_missing_price)
+    assert encode_message(live_missing_price_halted)
+    assert snap_missing_price["sid"] == "510050.SH"
+    assert live_missing_price_halted["security"] == "510050.SH"
+    assert live_missing_price_halted["paused"] is True
+
+    keyed_missing_price_unknown_paused = _normalize_live_current_tick(
+        _select_tick(
+            {
+                "ticks": {
+                    "510050.SH": {
+                        "source": "big_qmt_full_tick",
+                        "source_time": "2026-11-30T14:50:00+08:00",
+                        "query_completed_time": "2026-11-30T14:50:00+08:00",
+                        "feed_health": {"status": "healthy"},
+                    }
+                }
+            },
+            "510050.XSHG",
+        ),
+        "510050.XSHG",
+    )
+    assert encode_message(keyed_missing_price_unknown_paused)
+    assert keyed_missing_price_unknown_paused["security"] == "510050.SH"
+    assert "paused" not in keyed_missing_price_unknown_paused
