@@ -1,7 +1,7 @@
 #encoding:gbk
 # Author: BruceLee
-# Date: 2026-12-14
-# Version: 20261214_log_fallback_v1
+# Date: 2026-09-08
+# Version: 20260908_dividend_facts_v1
 # 职责：在大 QMT 内提供现有 HTTP 行情和交易桥接，以及完整除权事件事实。
 # 输入：HTTP 请求、ContextInfo 和下方现有账户/端口/认证配置。
 # 输出：兼容现有客户端的 JSON；除权事件同时保留旧字段及 QMT 原始七字段。
@@ -44,7 +44,7 @@ LISTEN_PORT = 9000
 
 # Build marker shown in startup logs and /health. Update this when copying a new
 # helper build into QMT so tests can prove the running file version.
-GATEWAY_BUILD_ID = "20261214_log_fallback_v1"
+GATEWAY_BUILD_ID = "20260908_dividend_facts_v1"
 
 # 除权事实协议版本；仅说明字段格式，不证明本地事件已下载完整或算法验收通过。
 DIVIDEND_EVENT_SCHEMA = "big-qmt-dividend-events/v1"
@@ -242,39 +242,21 @@ except Exception as exc:
     _boot_print("log file resolve failed fallback=%s error=%s" % (LOG_FILE, exc))
 
 
-class _QmtLogHandler(TimedRotatingFileHandler):
-    """管理助手的每日文件日志。QMT 拒绝写入后，本次运行仅保留原生输出。"""
-
-    _denied = False
-
-    def emit(self, record):
-        """接收一条日志记录并尝试写入，权限被拒后跳过文件写入，返回 None。"""
-        if not self._denied:
-            super().emit(record)
-
-    def handleError(self, record):
-        """处理当前记录的写入异常，权限被拒仅提示一次，其他错误交给标准库，返回 None。"""
-        if not isinstance(sys.exc_info()[1], PermissionError):
-            return super().handleError(record)
-        self._denied = True
-        _boot_print("文件日志权限被拒，本次运行保留 QMT 原生日志 log_file=%s" % self.baseFilename)
-
-
 def _setup_logger() -> logging.Logger:
-    """无参数，配置并返回助手日志器，重新加载时替换旧文件处理器，保留原生输出。"""
     logger = logging.getLogger("bt_big_qmt_gateway")
     logger.setLevel(LOG_LEVEL)
     formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
     file_exists = False
     for handler in list(logger.handlers):
         if getattr(handler, "baseFilename", None) == LOG_FILE:
-            if isinstance(handler, _QmtLogHandler):
+            if isinstance(handler, TimedRotatingFileHandler):
                 file_exists = True
                 handler.backupCount = LOG_BACKUP_COUNT
                 handler.setLevel(LOG_LEVEL)
                 handler.setFormatter(formatter)
             else:
-                # 同一解释器重新加载时，移除旧版本的处理器并重新判断写入权限。
+                # QMT may reload a strategy in the same interpreter. Replace a
+                # stale plain FileHandler so rotation takes effect immediately.
                 logger.removeHandler(handler)
                 try:
                     handler.close()
@@ -282,7 +264,7 @@ def _setup_logger() -> logging.Logger:
                     pass
     if not file_exists:
         try:
-            file_handler = _QmtLogHandler(
+            file_handler = TimedRotatingFileHandler(
                 LOG_FILE,
                 when=LOG_ROTATE_WHEN,
                 interval=LOG_ROTATE_INTERVAL,
@@ -292,7 +274,7 @@ def _setup_logger() -> logging.Logger:
                 utc=LOG_ROTATE_UTC,
             )
         except TypeError:
-            file_handler = _QmtLogHandler(
+            file_handler = TimedRotatingFileHandler(
                 LOG_FILE,
                 when=LOG_ROTATE_WHEN,
                 interval=LOG_ROTATE_INTERVAL,
@@ -340,7 +322,7 @@ def _emit(level: str, message: str, *args: Any) -> None:
 
 _emit(
     "info",
-    "logger configured log_file=%s rotate=%s interval=%s backups=%s utc=%s cwd=%s file=%s",
+    "logger ready log_file=%s rotate=%s interval=%s backups=%s utc=%s cwd=%s file=%s",
     LOG_FILE,
     LOG_ROTATE_WHEN,
     LOG_ROTATE_INTERVAL,

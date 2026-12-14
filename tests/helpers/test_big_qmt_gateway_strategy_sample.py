@@ -388,7 +388,7 @@ def test_runtime_health_reports_gateway_build_id():
 
     health = runtime.health()
 
-    assert helper.GATEWAY_BUILD_ID == "20261214_log_fallback_v1"
+    assert helper.GATEWAY_BUILD_ID == "20260908_dividend_facts_v1"
     assert health["gateway_build_id"] == helper.GATEWAY_BUILD_ID
 
 
@@ -413,84 +413,6 @@ def test_helper_uses_daily_log_rotation_with_five_backups():
     assert health["log_backup_count"] == 5
     assert health["log_rotate_utc"] is False
     assert health["log_file_size_bytes"] >= 0
-
-
-def test_helper_denied_log_open_keeps_native_output(monkeypatch, capsys):
-    """用补丁与捕获夹具验证首次打开受限只告警一次，重载可恢复写入，返回 None。"""
-    attempts = []
-
-    def deny_open(handler):
-        """接收文件处理器，记录尝试并抛出权限异常，不创建文件，无返回值。"""
-        attempts.append(handler.baseFilename)
-        raise PermissionError("Forbidden fileIO")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(TimedRotatingFileHandler, "_open", deny_open)
-        helper = _load_helper()
-        helper._emit("info", "第一条请求")
-        helper._emit("warning", "第二条请求")
-
-    output = capsys.readouterr()
-    assert attempts == [helper.LOG_FILE]
-    assert output.out.count("文件日志权限被拒") == 1
-    assert "第一条请求" in output.out and "第二条请求" in output.out
-    assert "Logging error" not in output.err
-    reloaded = _load_helper()
-    handlers = [h for h in reloaded.LOGGER.handlers if getattr(h, "baseFilename", None) == helper.LOG_FILE]
-    assert len(handlers) == 1
-    assert handlers[0].stream is not None
-
-
-def test_helper_denied_rollover_preserves_other_logs(tmp_path, monkeypatch, capsys):
-    """用临时目录和补丁验证跨日拒绝仅影响该文件，正常写入与其他错误仍可观察，返回 None。"""
-    helper = _load_helper()
-    path = tmp_path / "daily.log"
-    handler = helper._QmtLogHandler(str(path), when="midnight", encoding="utf-8", delay=True)
-    record = helper.LOGGER.makeRecord("qmt", 20, __file__, 1, "正常写入", (), None)
-    attempts = []
-
-    def deny_rollover():
-        """无参数，记录轮转次数并抛出权限异常以模拟 QMT 拒绝，无返回值。"""
-        attempts.append(1)
-        raise PermissionError("Forbidden fileIO")
-
-    try:
-        handler.handle(record)
-        assert path.read_text(encoding="utf-8").strip() == "正常写入"
-        monkeypatch.setattr(handler, "doRollover", deny_rollover)
-        handler.rolloverAt = 0
-        handler.handle(record)
-        handler.handle(record)
-        assert attempts == [1]
-        output = capsys.readouterr()
-        assert output.out.count("文件日志权限被拒") == 1
-        assert "Logging error" not in output.err
-        helper._emit("info", "原生日志仍可用")
-        assert "原生日志仍可用" in capsys.readouterr().out
-    finally:
-        handler.close()
-
-
-def test_helper_non_permission_log_errors_are_visible(tmp_path, monkeypatch, capsys):
-    """用临时路径、补丁和捕获夹具核实普通 I/O 错误不会被误判为权限限制，返回 None。"""
-    helper = _load_helper()
-    path = tmp_path / "recover.log"
-    handler = helper._QmtLogHandler(str(path), delay=True, encoding="utf-8")
-    record = helper.LOGGER.makeRecord("qmt", 20, __file__, 1, "恢复写入", (), None)
-
-    def fail_open():
-        """无参数，模拟临时设备故障抛出 OSError，无返回值。"""
-        raise OSError("temporary failure")
-
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(handler, "_open", fail_open)
-            handler.handle(record)
-        assert "temporary failure" in capsys.readouterr().err
-        handler.handle(record)
-        assert path.read_text(encoding="utf-8").strip() == "恢复写入"
-    finally:
-        handler.close()
 
 
 def test_runtime_reports_context_missing_for_current_tick_without_context():
