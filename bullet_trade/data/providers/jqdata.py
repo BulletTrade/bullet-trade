@@ -7,11 +7,12 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import pandas as pd
+from sqlalchemy import func
 
 from ..cache import CacheManager
 from ..pickle_compat import install_pickle_compat_shims
 from ..adjustment_cache import AdjustmentCache
-from .base import DataProvider
+from .base import DataProvider, _per_share_from_ten
 
 install_pickle_compat_shims()
 
@@ -37,6 +38,12 @@ jq.get_price_engine = _patched_get_price_engine
 logger = logging.getLogger(__name__)
 
 _FUTURES_INFO_FIELDS: Tuple[str, ...] = ("contract_multiplier", "tick_size", "trade_time")
+_FUND_CORPORATE_ACTION_TYPES = frozenset(
+    {
+        "fund", "etf", "lof", "mmf", "reits", "fja", "fjb", "fjm", "open_fund",
+        "bond_fund", "stock_fund", "qdii_fund", "money_market_fund", "mixture_fund",
+    }
+)
 
 
 def _normalize_futures_info(
@@ -181,7 +188,18 @@ class JQDataProvider(DataProvider):
             return None
 
     @staticmethod
-    def _extract_ratio(row: Dict[str, Any], ratio_keys: List[str], number_key: str) -> float:
+    def _extract_ratio(
+        row: Dict[str, Any],
+        ratio_keys: List[str],
+        number_key: str,
+        *,
+        implementation_base_only: bool = False,
+    ) -> float:
+        """从财务行的显式比例或股数与股本计算每十股比例，无法计算时返回零。
+
+        ratio_keys 为按优先级排列的比例字段，number_key 为股数字段。
+        仅使用实施股本时，跳过旧接口对其他股本及无股本小额数据的回退。
+        """
         for key in ratio_keys:
             ratio_val = JQDataProvider._safe_float(row.get(key))
             if ratio_val is not None:
@@ -191,18 +209,23 @@ class JQDataProvider(DataProvider):
         if number_val is None or number_val == 0.0:
             return 0.0
 
-        base_candidates = [
-            "distributed_share_base_implement",
-            "distributed_share_base_board",
-            "distributed_share_base_shareholders",
-            "total_capital_before_transfer",
-            "float_capital_before_transfer",
-        ]
+        base_candidates = ["distributed_share_base_implement"]
+        if not implementation_base_only:
+            base_candidates.extend(
+                [
+                    "distributed_share_base_board",
+                    "distributed_share_base_shareholders",
+                    "total_capital_before_transfer",
+                    "float_capital_before_transfer",
+                ]
+            )
         for base_key in base_candidates:
             base_val = JQDataProvider._safe_float(row.get(base_key))
             if base_val and base_val > 0:
                 return (number_val / base_val) * 10.0
 
+        if implementation_base_only:
+            return 0.0
         if number_val < 100.0:
             return number_val
 
@@ -441,7 +464,6 @@ class JQDataProvider(DataProvider):
             members = set(df.index) if df is not None else set()
         self._fund_membership_cache[subtype] = members
         return members
-
 
     def get_trade_days(self, start_date: Optional[Union[str, datetime]] = None,
                         end_date: Optional[Union[str, datetime]] = None,
@@ -884,6 +906,118 @@ class JQDataProvider(DataProvider):
         """
         _, sec_type = self._resolve_security_identity(security, ref_date)
         return sec_type
+
+    def get_corporate_actions_detail(
+        self, security: str, start_date=None, end_date=None
+    ) -> pd.DataFrame:
+        """只读查询股票或基金在可选除权日闭区间内的已实施权益，返回标准每股或每份明细。
+
+        无事件时仍返回 corporate_actions 的完整列。未知证券类型抛 ValueError，
+        证券资料、鉴权及财务查询异常直接向上传递。作者 BruceLee。
+        """
+        columns = [
+            "canonical_code",
+            "action_date",
+            "ex_date",
+            "announcement_date",
+            "record_date",
+            "payment_date",
+            "action_type",
+            "bonus_pre_tax",
+            "share_bonus_ratio",
+            "share_transfer_ratio",
+            "rights_issue_ratio",
+            "rights_issue_price",
+            "scale_factor",
+            "source_name",
+        ]
+        code = security.upper().replace(".SH", ".XSHG").replace(".SZ", ".XSHE")
+        info = jq.get_security_info(code, date=end_date)
+        kind = getattr(info, "type", None)
+        if isinstance(kind, str):
+            kind = kind.lower()
+        if kind == "stock":
+            table = finance.STK_XR_XD
+            ex_day = table.a_xr_date
+            progress = func.trim(table.plan_progress)
+            missing_progress = progress.is_(None) | (progress == "")
+            q = query(table).filter(
+                table.code == code,
+                ex_day.isnot(None),
+                table.bonus_cancel_pub_date.is_(None),
+                progress.in_(("实施方案", "已实施"))
+                | (missing_progress & table.implementation_pub_date.isnot(None)),
+            )
+            dates = ("a_xr_date", "implementation_pub_date", "a_registration_date", "a_bonus_date")
+        elif kind in _FUND_CORPORATE_ACTION_TYPES:
+            table = finance.FUND_DIVIDEND
+            ex_day = table.ex_date
+            q = query(table).filter(
+                table.code == code.split(".")[0],
+                ex_day < "2200-01-01",
+                table.dividend_cancel_date.is_(None),
+                (table.process_id == 405002)
+                | (table.process_id.is_(None) & (func.trim(table.process) == "实施方案")),
+            )
+            dates = ("ex_date", "pub_date", "record_date", "pay_date")
+        else:
+            raise ValueError(f"无法查询该证券的股票或基金权益明细：{code} ({kind})")
+        if start_date is not None:
+            q = q.filter(ex_day >= pd.Timestamp(start_date).date())
+        if end_date is not None:
+            q = q.filter(ex_day <= pd.Timestamp(end_date).date())
+
+        raw = finance.run_query(q.order_by(ex_day))
+        records = []
+        for row in raw.astype(object).where(raw.notna(), None).to_dict("records"):
+            day, announcement, registration = (self._to_date(row[key]) for key in dates[:3])
+            if pd.isna(day):
+                continue
+            payment = self._to_date(row.get(dates[3]))
+            if kind == "stock":
+                cash = _per_share_from_ten(row["bonus_ratio_rmb"] or 0)
+                bonus = _per_share_from_ten(
+                    self._extract_ratio(
+                        row,
+                        ["dividend_ratio", "stock_dividend_ratio"],
+                        "dividend_number",
+                        implementation_base_only=True,
+                    )
+                )
+                transfer = _per_share_from_ten(
+                    self._extract_ratio(
+                        row,
+                        ["transfer_ratio", "stock_transfer_ratio"],
+                        "transfer_number",
+                        implementation_base_only=True,
+                    )
+                )
+                scale = 1.0 + (bonus + transfer)
+            else:
+                if pd.isna(payment):
+                    payment = self._to_date(row.get("fund_paid_date"))
+                cash = float(row["proportion"] or 0)
+                bonus = transfer = None
+                scale = float(row["split_ratio"] or 1.0)
+            records.append(
+                {
+                    "canonical_code": code,
+                    "action_date": day,
+                    "ex_date": day,
+                    "announcement_date": announcement,
+                    "record_date": registration,
+                    "payment_date": payment,
+                    "action_type": "split" if not cash and scale != 1.0 else "dividend",
+                    "bonus_pre_tax": cash,
+                    "share_bonus_ratio": bonus,
+                    "share_transfer_ratio": transfer,
+                    "rights_issue_ratio": None,
+                    "rights_issue_price": None,
+                    "scale_factor": scale,
+                    "source_name": self.name,
+                }
+            )
+        return pd.DataFrame.from_records(records, columns=columns)
 
     def get_split_dividend(self, security: str,
                            start_date: Optional[Union[str, datetime, Date]] = None,

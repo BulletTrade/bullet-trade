@@ -1,13 +1,25 @@
+"""远程 QMT 数据提供者。
+
+作者：BruceLee
+职责：将数据 API 请求转发给 BulletTrade Server，恢复标准数据形状。
+输入：行情、日历、证券资料和权益查询参数。
+输出：行情与权益明细 DataFrame、交易日、证券资料及实时行情。
+上下游：数据 API 经由本模块和远程连接调用服务端数据适配器。
+环境约定：使用现有远程连接配置，权益明细需要服务端提供每股事实。
+"""
+
 from __future__ import annotations
 
 import ast
+import math
 import os
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Union
 
+import numpy as np
 import pandas as pd
 
-from .base import DataProvider
+from .base import CORPORATE_ACTION_COLUMNS, DataProvider
 from ...remote import RemoteQmtConnection
 
 
@@ -34,6 +46,88 @@ _PRICE_FIELD_NAMES = {
     "settlementprice",
     "settelementprice",
 }
+
+_DIVIDEND_SCHEMA = "big-qmt-dividend-events/v1"
+_DIVIDEND_FIELDS = ("cash_per_share", "gift", "transfer", "rights", "rights_price")
+_SECURITY_SUFFIXES = {
+    "SH": "XSHG",
+    "SS": "XSHG",
+    "SSE": "XSHG",
+    "SZ": "XSHE",
+    "SZE": "XSHE",
+    "SZSE": "XSHE",
+    "BJ": "XBJG",
+    "BSE": "XBJG",
+}
+
+
+def _dividend_security(security: str) -> str:
+    """输入 QMT 或聚宽证券代码，返回统一市场后缀；非法类型抛出 ValueError。"""
+    if not isinstance(security, str) or not security.strip():
+        raise ValueError("QMT server 权益事件证券代码无效")
+    code, separator, suffix = security.strip().upper().partition(".")
+    return f"{code}{separator}{_SECURITY_SUFFIXES.get(suffix, suffix)}"
+
+
+def _check_dividend_security(event: Dict[str, Any], code: str) -> None:
+    """输入权益原始行和请求证券，核对行内已提供的证券标识，无返回值。
+
+    已提供的证券标识无效或与请求证券不一致时抛出 ValueError。
+    """
+    for field in ("code", "security"):
+        if field in event:
+            event_code = _dividend_security(event[field])
+            expected = code if "." in event_code else code.partition(".")[0]
+            if event_code != expected:
+                raise ValueError(f"QMT server 权益事件证券不匹配：{code} 与 {event_code}")
+
+
+def _dividend_number(raw: Any, code: str, field: str) -> float:
+    """输入原始字段、证券和字段名，返回有限浮点数；缺失或非法数值抛出 ValueError。"""
+    try:
+        if isinstance(raw, (bool, np.bool_)):
+            raise ValueError("数值字段不能是布尔值")
+        value = float(raw)
+        if math.isfinite(value):
+            return value
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"QMT server 权益金额或比例无效：{code} {field}") from exc
+    raise ValueError(f"QMT server 权益金额或比例无效：{code} {field}")
+
+
+def _dividend_values(
+    event: Dict[str, Any], code: str
+) -> tuple[float, float, float, float, Optional[float], float]:
+    """输入权益行和证券，返回每股金额、送转配比例、配股价及免费系数。
+
+    零配股时价格值可为 None，返回时保留该值。缺少必需字段、数值无效、正配股缺
+    价格值或免费倍数非正时抛出 ValueError。
+    """
+    if not all(field in event for field in _DIVIDEND_FIELDS):
+        raise ValueError(f"QMT server 权益事件缺少明细字段，需要支持 {_DIVIDEND_SCHEMA}")
+    cash, gift, transfer, rights = (
+        _dividend_number(event[field], code, field) for field in _DIVIDEND_FIELDS[:-1]
+    )
+    price = event["rights_price"]
+    if rights or price is not None:
+        price = _dividend_number(price, code, "rights_price")
+    scale = 1.0 + gift + transfer
+    if min(cash, rights) < 0 or (price is not None and price < 0) or not 0 < scale < math.inf:
+        raise ValueError(f"QMT server 权益金额或比例无效：{code}")
+    return cash, gift, transfer, rights, price, scale
+
+
+def _dividend_date(raw: Any) -> date:
+    """输入权益日期原值，返回自然日；缺失或无效日期抛出 ValueError。"""
+    if not isinstance(raw, (str, date, np.datetime64)) or pd.isna(raw):
+        raise ValueError("QMT server 权益事件日期无效")
+    try:
+        day = pd.Timestamp(raw).date()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("QMT server 权益事件日期无效") from exc
+    if pd.isna(day):
+        raise ValueError("QMT server 权益事件日期无效")
+    return day
 
 
 def _env(key: str, default: Optional[str] = None) -> Optional[str]:
@@ -317,9 +411,93 @@ class RemoteQmtProvider(DataProvider):
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
+        """输入证券代码及可选日期区间，返回供引擎使用的权益事件列表。
+
+        经远程连接执行只读请求，日期恢复为自然日，份额系数仅计免费送转。
+        事件列表不明确、日期或证券标识无效、金额不合法或免费系数无法核验时抛出
+        ValueError。远程连接异常原样传播。
+        """
         payload = {"security": security, "start": start_date, "end": end_date}
         resp = self._connection.request("data.get_split_dividend", payload)
-        return resp.get("events") or []
+        if not isinstance(resp, dict) or not isinstance(resp.get("events"), list):
+            raise ValueError("QMT server 未返回明确的权益事件列表")
+        code = _dividend_security(security)
+        records = []
+        for event in resp["events"]:
+            if not isinstance(event, dict):
+                raise ValueError("QMT server 权益事件格式无效")
+            _check_dividend_security(event, code)
+            day = _dividend_date(event.get("date"))
+            if resp.get("schema") == _DIVIDEND_SCHEMA or any(
+                field in event for field in _DIVIDEND_FIELDS
+            ):
+                cash, _, _, _, _, scale = _dividend_values(event, code)
+                per_base = _dividend_number(event.get("per_base"), code, "per_base")
+                if per_base <= 0 or not per_base.is_integer() or not math.isfinite(cash * per_base):
+                    raise ValueError(f"QMT server 权益金额或比例无效：{code}")
+                records.append(
+                    {**event, "date": day, "scale_factor": scale, "bonus_pre_tax": cash * per_base}
+                )
+            else:
+                if _dividend_number(event.get("scale_factor"), code, "scale_factor") != 1:
+                    raise ValueError("QMT server 旧版权益事件无法核验免费送转比例")
+                cash = _dividend_number(event.get("bonus_pre_tax"), code, "bonus_pre_tax")
+                per_base = _dividend_number(event.get("per_base"), code, "per_base")
+                if cash < 0 or per_base <= 0 or not per_base.is_integer():
+                    raise ValueError(f"QMT server 权益金额或比例无效：{code}")
+                records.append({**event, "date": day})
+        return records
+
+    def get_corporate_actions_detail(
+        self, security: str, start_date=None, end_date=None
+    ) -> pd.DataFrame:
+        """输入证券与可选除权日闭区间，返回大 QMT 的每股或每份权益明细表。
+
+        经远程连接执行只读请求。响应缺少明确事件列表、空列表缺少有效 schema、明细
+        缺字段或日期、证券标识、数值无效时抛出 ValueError。远程连接异常原样传播。
+        """
+        start = _dividend_date(start_date) if start_date is not None else None
+        end = _dividend_date(end_date) if end_date is not None else None
+        payload = {
+            "security": security,
+            "start": start.isoformat() if start is not None else None,
+            "end": end.isoformat() if end is not None else None,
+        }
+        resp = self._connection.request("data.get_split_dividend", payload)
+        if not isinstance(resp, dict) or not isinstance(resp.get("events"), list):
+            raise ValueError("QMT server 未返回明确的权益事件列表")
+        if not resp["events"] and resp.get("schema") != _DIVIDEND_SCHEMA:
+            raise ValueError("QMT server 空权益明细缺少明确的 schema")
+        code = _dividend_security(security)
+        records = []
+        for event in resp["events"]:
+            if not isinstance(event, dict):
+                raise ValueError("QMT server 权益事件格式无效")
+            _check_dividend_security(event, code)
+            cash, gift, transfer, rights, price, scale = _dividend_values(event, code)
+            day = _dividend_date(event.get("date"))
+            if (start is not None and day < start) or (end is not None and day > end):
+                continue
+            records.append(
+                {
+                    "canonical_code": code,
+                    "action_date": day,
+                    "ex_date": day,
+                    **{
+                        field: None if event.get(field) is None else _dividend_date(event[field])
+                        for field in ("announcement_date", "record_date", "payment_date")
+                    },
+                    "action_type": "rights" if rights > 0 else "dividend" if cash > 0 else "split",
+                    "bonus_pre_tax": cash,
+                    "share_bonus_ratio": gift,
+                    "share_transfer_ratio": transfer,
+                    "rights_issue_ratio": rights,
+                    "rights_issue_price": price,
+                    "scale_factor": scale,
+                    "source_name": self.name,
+                }
+            )
+        return pd.DataFrame.from_records(records, columns=CORPORATE_ACTION_COLUMNS)
 
     def get_security_info(
         self,

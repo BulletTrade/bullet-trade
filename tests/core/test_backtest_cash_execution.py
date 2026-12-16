@@ -265,7 +265,7 @@ def test_distribution_uses_same_cash_precision(make_engine, decimals, expected):
     set_option("equity_cash_decimals", decimals)
     engine._apply_cash_dividend(
         code=engine.test_code, pos=position, gross_div=0.0075, base_lot=1,
-        tax_rate=0, sec_type="fund", split_ratio=1, pre_event_amount=3,
+        tax_rate=0, sec_type="fund", pre_event_amount=3,
         eff_date=engine.context.current_dt.date(), portfolio=engine.context.portfolio,
     )
     assert engine.context.portfolio.available_cash == pytest.approx(expected)

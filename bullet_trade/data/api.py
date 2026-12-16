@@ -1,5 +1,6 @@
 """
 数据API包装
+作者 BruceLee。
 
 包装多数据源的函数，避免未来函数，确保回测准确性
 """
@@ -105,6 +106,12 @@ def _create_provider(
         provider_cfg = dict(config.get("gm", {}) or {})
         provider_cfg.update(overrides)
         return GmDataProvider(provider_cfg)
+    if target == "jqdata_rpc":
+        from .providers.jqdata_rpc import JQDataRpcProvider
+
+        provider_cfg = dict(config.get("jqdata_rpc", {}) or {})
+        provider_cfg.update(overrides)
+        return JQDataRpcProvider(provider_cfg)
     if target == "jqdata":
         from .providers.jqdata import JQDataProvider
 
@@ -2206,11 +2213,14 @@ def _ensure_history_view(api_name: str, date_value: Optional[Date]) -> None:
         raise UserError(f"{provider_name} 数据源不支持 {api_name} 的历史视角，回测中不可用")
 
 
+def _has_strict_query_errors() -> bool:
+    """无输入，返回当前已装配的默认数据源是否要求传播查询异常；不触发初始化。"""
+    return getattr(_provider, "strict_query_errors", False) is True
+
+
 def _raise_if_not_implemented(error: Exception) -> None:
-    """输入查询异常，无返回；未实现或严格本地查询失败原样传播，不伪装空结果。"""
-    if isinstance(error, NotImplementedError) or (
-        _provider is not None and getattr(type(_provider), "strict_query_errors", False)
-    ):
+    """输入查询异常，无返回。遇到 NotImplementedError 或默认数据源启用严格查询时原样抛出。"""
+    if isinstance(error, NotImplementedError) or _has_strict_query_errors():
         raise error
 
 

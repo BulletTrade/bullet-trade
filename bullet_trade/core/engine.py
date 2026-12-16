@@ -29,6 +29,7 @@ import pandas as pd
 jq = None
 
 from ..core.exceptions import BacktestDataError, FutureDataError
+from ..data.api import _has_strict_query_errors
 from ..data.api import get_data_provider
 from ..data.api import get_extras as _data_api_get_extras
 from ..data.api import get_price as _data_api_get_price
@@ -1223,6 +1224,8 @@ class BacktestEngine:
             market_periods: 当日交易时段。
             state: 当日回放状态，跨时刻携带时钟与分红标记。
             tick_snapshot: 本时刻投递的 tick 快照；非 tick 事件时为 None。
+
+        无返回，更新当日回放状态。严格数据源的盘前权益处理异常原样传播。
         """
 
         self._update_current_time(current_dt, state.previous_event_dt)
@@ -1233,6 +1236,8 @@ class BacktestEngine:
             try:
                 self._apply_dividends_for_day(state.trade_day)
             except Exception as e:
+                if _has_strict_query_errors():
+                    raise
                 log.warning(f"盘前分红处理失败: {e}")
             state.dividends_applied = True
             self._raise_if_backtest_data_error()
@@ -1640,9 +1645,9 @@ class BacktestEngine:
         self._tick_snapshots.clear()
 
     def _apply_dividends_for_day(self, trade_day: datetime):
-        """开盘前处理当日生效的权益变动（分红、送转/拆分），同步持仓与现金口径。
+        """输入回放交易日，开盘前将已生效的分红和份额变动应用到持仓和现金，无返回值。
 
-        注意：如果除权日当天停牌，延迟到复牌日再处理（与聚宽行为一致）。
+        除权日停牌时延迟至后续处理，严格数据源的查询或入账异常原样传播。
         """
         portfolio = self.context.portfolio
         if not portfolio.positions:
@@ -1666,28 +1671,23 @@ class BacktestEngine:
                 if not corp_actions:
                     continue
 
+                actions_by_date = {}
                 for action in corp_actions:
-                    eff_date = action.get("date")
-                    split_ratio = float(action.get("scale_factor", 1.0) or 1.0)
-                    gross_div = float(action.get("bonus_pre_tax", 0.0) or 0.0)
-
-                    # 生成事件唯一键，用于避免重复处理
+                    if not self._is_action_effective_today(action, current_date):
+                        continue
+                    eff_date = action["date"]
+                    split_ratio = float(action.get("scale_factor") or 1.0)
+                    gross_div = float(action.get("bonus_pre_tax") or 0.0)
                     event_key = f"{code}_{eff_date}_{split_ratio}_{gross_div}"
                     if event_key in self._processed_dividend_keys:
-                        log.debug(f"{code} 分红/拆分事件已处理过，跳过: {event_key}")
                         continue
-
-                    # 记录完整的分红/拆分事件信息
-                    log.debug(
-                        f"{code} 分红/拆分事件: 除权日={eff_date}, 当前日={current_date}, "
-                        f"拆分比例={split_ratio:.4f}, 派息={gross_div:.4f}, "
-                        f"当前持仓={pos.total_amount}股, 当前价格={pos.price:.4f}"
+                    # 同一查询内也可能出现重复记录，沿用原事件键去重。
+                    actions_by_date.setdefault(eff_date, {})[event_key] = (
+                        split_ratio, gross_div, int(action.get("per_base") or 10),
+                        action.get("security_type", "stock"),
                     )
 
-                    if not self._is_action_effective_today(action, current_date):
-                        log.debug(f"{code} 分红/拆分事件: 除权日 {eff_date} 未到当日 {current_date}，跳过")
-                        continue
-
+                for eff_date, day_events in sorted(actions_by_date.items()):
                     if self._position_not_eligible_for_action(pos, eff_date):
                         log.info(
                             f"{code} 分红/拆分事件跳过: 除权日={eff_date}, "
@@ -1696,59 +1696,40 @@ class BacktestEngine:
                         )
                         continue
 
-                    # 检查除权日当天是否停牌：如果停牌则延迟到复牌日处理
-                    # 使用直接调用 provider 的方式绕过 avoid_future_data 限制
-                    is_paused = self._is_security_paused_on_date(code, eff_date)
-                    log.debug(f"{code} 停牌检测结果: 除权日 {eff_date} 停牌={is_paused}")
-
-                    if is_paused:
+                    if self._is_security_paused_on_date(code, eff_date):
                         if eff_date == current_date:
-                            # 除权日就是今天，今天停牌，延迟处理
-                            log.info(
-                                f"{code} 在除权日 {current_date} 停牌，除权事件（拆分={split_ratio:.4f}，派息={gross_div:.4f}）延迟到复牌日处理"
-                            )
+                            log.info(f"{code} 在除权日 {eff_date} 停牌，延迟处理权益事件")
                             continue
-                        else:
-                            # 除权日已过去且停牌，今天是复牌后的第一个处理机会
-                            log.info(f"{code} 除权日 {eff_date} 停牌，今日 {current_date} 执行延迟的除权事件")
+                        log.info(f"{code} 除权日 {eff_date} 停牌，今日 {current_date} 执行延迟的除权事件")
 
-                    sec_type = action.get("security_type", "stock")
-                    # 内部口径：统一为 split_ratio/gross_div/base_lot
-                    split_ratio = float(action.get("scale_factor", 1.0) or 1.0)
-                    gross_div = float(action.get("bonus_pre_tax", 0.0) or 0.0)
-                    base_lot = int(action.get("per_base", 10) or 10)
-
-                    # 记录事件前股数用于现金红利口径（若同日既有拆分又有现金红利，按拆分前股数计算）
+                    # 同一除权日的现金和成本均以权益前份额为基数，最后一次性调整份额。
                     pre_event_amount = pos.total_amount
-
-                    # 送转/拆分调整持仓与成本
-                    if split_ratio and abs(split_ratio - 1.0) > 1e-9:
-                        self._apply_split(
-                            code=code,
-                            pos=pos,
-                            split_ratio=split_ratio,
-                            eff_date=eff_date,
-                            portfolio=portfolio,
-                        )
-                    # 现金红利（基金类免税；股票按税率扣减）
-                    if gross_div > 0:
-                        self._apply_cash_dividend(
-                            code=code,
-                            pos=pos,
-                            gross_div=gross_div,
-                            base_lot=base_lot,
-                            tax_rate=tax_rate,
-                            sec_type=sec_type,
-                            split_ratio=split_ratio,
-                            pre_event_amount=pre_event_amount,
-                            eff_date=eff_date,
-                            portfolio=portfolio,
-                        )
-
-                    # 记录已处理的分红事件，避免重复处理
-                    self._processed_dividend_keys.add(event_key)
-                    log.debug(f"{code} 分红/拆分事件已处理: {event_key}")
+                    day_split_ratio = 1.0
+                    for split_ratio, gross_div, base_lot, sec_type in day_events.values():
+                        day_split_ratio *= split_ratio
+                        if gross_div > 0:
+                            self._apply_cash_dividend(
+                                code=code,
+                                pos=pos,
+                                gross_div=gross_div,
+                                base_lot=base_lot,
+                                tax_rate=tax_rate,
+                                sec_type=sec_type,
+                                pre_event_amount=pre_event_amount,
+                                eff_date=eff_date,
+                                portfolio=portfolio,
+                            )
+                    self._apply_split(
+                        code=code,
+                        pos=pos,
+                        split_ratio=day_split_ratio,
+                        eff_date=eff_date,
+                        portfolio=portfolio,
+                    )
+                    self._processed_dividend_keys.update(day_events)
             except Exception as e:
+                if _has_strict_query_errors():
+                    raise
                 log.debug(f"处理分红失败 {code}: {e}")
 
         # 更新账户价值
@@ -2201,12 +2182,11 @@ class BacktestEngine:
         base_lot: int,
         tax_rate: float,
         sec_type: str,
-        split_ratio: float,
         pre_event_amount: int,
         eff_date: "date",
         portfolio: "Portfolio",
     ) -> None:
-        """应用现金分红：按口径入账现金，并按税前派息冲减平均成本。"""
+        """输入证券、持仓、组合、除权日、税前派息、派息基数、税率、证券类型和除权前份额，无返回。更新现金、持仓成本及事件列表，入账异常向上传播。"""
         if gross_div <= 0:
             return
         if sec_type in ("fund", "etf", "lof", "fja", "fjb"):
@@ -2219,9 +2199,7 @@ class BacktestEngine:
         positions_value_before = portfolio.positions_value
         cash_before = portfolio.available_cash
 
-        use_pre = bool(split_ratio and abs(split_ratio - 1.0) > 1e-9)
-        amount_for_dividend = pre_event_amount if use_pre else pos.total_amount
-        cash_in = (amount_for_dividend / base_lot) * net_bonus if base_lot else 0.0
+        cash_in = (pre_event_amount / base_lot) * net_bonus if base_lot else 0.0
         cash_in = self._round_equity_cash(cash_in)
         if cash_in <= 0:
             return
@@ -2258,16 +2236,10 @@ class BacktestEngine:
             }
         )
 
-        # 平均成本冲减（按税前派息口径；如当日发生拆分需折算至新股数）
-        try:
-            reduce_per_old_share = (gross_div / base_lot) if base_lot else 0.0
-            if reduce_per_old_share > 0 and pos.avg_cost > 0:
-                factor = split_ratio if (split_ratio and abs(split_ratio - 1.0) > 1e-9) else 1.0
-                per_new_share_reduce = reduce_per_old_share / factor
-                pos.avg_cost = max(0.0, pos.avg_cost - per_new_share_reduce)
-                pos.acc_avg_cost = pos.avg_cost
-        except Exception:
-            pass
+        # 成本仍是拆分前每份成本，按每份税前派息冲减。
+        if pos.avg_cost > 0:
+            pos.avg_cost = max(0.0, pos.avg_cost - gross_div / base_lot)
+            pos.acc_avg_cost = pos.avg_cost
 
     @staticmethod
     def _positive_price_or_none(value: Any) -> Optional[float]:
@@ -2462,15 +2434,17 @@ class BacktestEngine:
         return bar, None
 
     def _load_corporate_actions(
-        self, code: str, start_date: datetime.date, end_date: datetime.date
+        self, code: str, start_date: date, end_date: date
     ) -> List[Dict[str, Any]]:
-        """加载标的在区间内的分红/拆分等权益事件。失败时返回空列表。"""
+        """输入证券和起止日，返回区间内权益事件。严格数据源的查询异常原样传播，其他查询失败时返回空列表。"""
         try:
             from ..data.api import get_split_dividend
 
             events = get_split_dividend(code, start_date=start_date, end_date=end_date)
             return events or []
         except Exception:
+            if _has_strict_query_errors():
+                raise
             return []
 
     @staticmethod

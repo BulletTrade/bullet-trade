@@ -16,12 +16,14 @@ import itertools
 import logging
 import math
 import os
+import re
 import struct
 import time
+from collections import Counter
 from datetime import date as Date
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 import numpy as np
@@ -29,7 +31,7 @@ import numpy as np
 from ..qmt_adjustment import AdjustmentEvent
 
 from ..adjustment_cache import AdjustmentCache
-from .base import DataProvider
+from .base import CORPORATE_ACTION_COLUMNS, DataProvider
 
 __all__ = ["EasyTdxProvider"]
 
@@ -731,7 +733,11 @@ class EasyTdxProvider(DataProvider):
             return default
 
     def _fetch_xdxr_events(self, security: str) -> pd.DataFrame:
-        """输入证券，返回事件表；读取失败抛错；成功表当天复用，未命中产生只读网络请求。"""
+        """输入证券代码，返回按日期排序的除权除息和扩缩股事件表。
+
+        成功表当天复用，未命中时只读查询通达信。SDK 不可用、读取失败或返回值不是表时
+        抛出 RuntimeError。日期或类别无效、已提供的市场或证券代码不匹配时抛出 ValueError。
+        """
         key = self.jq_to_tdx(security)
         hit, cached = self._adjustment_cache.get(key)
         if hit:
@@ -810,25 +816,90 @@ class EasyTdxProvider(DataProvider):
                         client.close()
                     except Exception:
                         pass
-        if records is None:
+        if not isinstance(records, pd.DataFrame):
             raise RuntimeError("easy_tdx 除权事件读取未返回结果")
-        df = pd.DataFrame(records).copy()
-        if df.empty:
-            df = pd.DataFrame()
-            if records is not None:
-                self._adjustment_cache.put(key, df)
-            return df
-        if "date" not in df.columns:
-            raise RuntimeError("easy_tdx 除权事件缺少日期")
-        df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        valid_dates = df["date"].notna().all()
-        df.dropna(subset=["date"], inplace=True)
-        if "category" in df.columns:
-            df = df[df["category"] == 1]
-        df = df.sort_values("date").reset_index(drop=True)
-        if valid_dates:
-            self._adjustment_cache.put(key, df)
+        df = records.copy()
+        if len(df.index):
+            if not {"category", "date"}.issubset(df.columns):
+                raise ValueError("通达信权益事件缺少类别或日期")
+            if "market" in df and (
+                not pd.api.types.is_integer_dtype(df["market"])
+                or not df["market"].eq(market).fillna(False).all()
+            ):
+                raise ValueError(f"通达信权益事件市场或证券代码不匹配：{security}")
+            if "code" in df:
+                event_codes = df["code"]
+                if pd.api.types.is_integer_dtype(event_codes):
+                    event_codes = event_codes.astype(str).str.zfill(6)
+                if not event_codes.eq(code).fillna(False).all():
+                    raise ValueError(f"通达信权益事件市场或证券代码不匹配：{security}")
+            if not pd.api.types.is_integer_dtype(df["category"]) or df["category"].isna().any():
+                raise ValueError(f"通达信权益事件类别无效：{security}")
+            df["date"] = pd.to_datetime(df["date"].map(self._xdxr_date))
+            df = df[df["category"].isin((1, 11))].sort_values("date").reset_index(drop=True)
+        self._adjustment_cache.put(key, df)
         return df
+
+    @staticmethod
+    def _xdxr_date(value: Any) -> Date:
+        """输入通达信日期原值，返回自然日；缺失、数字或非法日期抛出 ValueError。"""
+        if not isinstance(value, (str, Date, np.datetime64)) or pd.isna(value):
+            raise ValueError("通达信权益事件日期无效")
+        try:
+            day = pd.Timestamp(value).date()
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("通达信权益事件日期无效") from exc
+        if pd.isna(day):
+            raise ValueError("通达信权益事件日期无效")
+        return day
+
+    @staticmethod
+    def _xdxr_values(event: pd.Series, code: str) -> Tuple[float, float, float, float, float]:
+        """输入权益行及证券，返回每股现金、送转、配股比例、配股价和免费系数。
+
+        SDK 已把分红及送转配比转换为每股。非法数值或无法核验的扩缩股抛出 ValueError。
+        """
+        if event.get("category") == 11:
+            raise ValueError(f"通达信权益事件 category=11 扩缩股比例无法核验：{code}")
+        values = []
+        for field in ("fenhong", "songzhuangu", "peigu", "peigujia"):
+            raw = event.get(field)
+            label = "配股价" if field == "peigujia" else "金额或比例"
+            try:
+                if isinstance(raw, (bool, np.bool_)):
+                    raise ValueError("数值字段不能是布尔值")
+                value = float(raw)
+                if not math.isfinite(value):
+                    raise ValueError("数值字段必须有限")
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"通达信权益事件{label}无效：{code} {field}") from exc
+            values.append(value)
+        cash, bonus, rights, price = values
+        if cash < 0 or rights < 0:
+            raise ValueError(f"通达信权益事件金额或比例无效：{code}")
+        if price < 0 or (rights > 0 and price == 0):
+            raise ValueError(f"通达信权益事件配股价无效：{code}")
+        scale = 1.0 + bonus
+        if not 0 < scale < math.inf:
+            raise ValueError(f"通达信权益事件的份额比例必须为有限正数：{code}")
+        return cash, bonus, rights, price, scale
+
+    def _iter_xdxr_actions(
+        self, code: str, start_date: Any, end_date: Any
+    ) -> Iterator[Tuple[Date, pd.Series, Tuple[float, float, float, float, float]]]:
+        """输入证券与可选日期闭区间，逐条返回除权日、来源行和经校验的每股权益。
+
+        未命中缓存时执行只读查询。SDK 读取失败抛出 RuntimeError；日期、证券标识
+        或权益数值无效，以及遇到无法核验的扩缩股时抛出 ValueError。
+        """
+        start = self._xdxr_date(start_date) if start_date is not None else None
+        end = self._xdxr_date(end_date) if end_date is not None else None
+        for _, event in self._fetch_xdxr_events(code).iterrows():
+            day = self._xdxr_date(event.get("date"))
+            if (start is not None and day < start) or (end is not None and day > end):
+                continue
+            if event.get("category") in (1, 11):
+                yield day, event, self._xdxr_values(event, code)
 
     def _event_adjust_factor(self, event: pd.Series, daily_raw: pd.DataFrame) -> float:
         """按单条除权除息事件计算前复权乘数。"""
@@ -857,7 +928,11 @@ class EasyTdxProvider(DataProvider):
         *,
         ref_date: Optional[Union[str, datetime, Date]] = None,
     ) -> pd.Series:
-        """按 TDX 除权除息事件为目标时间索引构造累计前复权 factor。"""
+        """输入行情客户端、证券、目标索引与参考日，返回累计前复权因子。
+
+        目标索引为空时返回空序列。读取原始行情或权益事件失败、原始日线缺失时
+        抛出 RuntimeError；权益无效或除权乘数无法计算时抛出 ValueError。
+        """
         if target_index.empty:
             return pd.Series(dtype="float64")
         daily_raw = self._fetch_daily_raw_for_factor(client, security)
@@ -883,6 +958,7 @@ class EasyTdxProvider(DataProvider):
             event_day = pd.Timestamp(event["date"]).normalize()
             if event_day > horizon:
                 continue
+            cash, bonus, rights, price, _ = self._xdxr_values(event, security)
             before = daily_raw[daily_raw.index < event_day]
             if before.empty:
                 # 早于已知行情起点的事件不影响区间内前复权比值，但绝对后复权不可验证。
@@ -893,11 +969,11 @@ class EasyTdxProvider(DataProvider):
             event_factor = float(
                 AdjustmentEvent(
                     date=event_day.date(),
-                    cash_per_share=str(event.get("fenhong", 0.0)),
-                    gift=str(event.get("songzhuangu", 0.0)),
+                    cash_per_share=str(cash),
+                    gift=str(bonus),
                     transfer="0",
-                    rights=str(event.get("peigu", 0.0)),
-                    rights_price=str(event.get("peigujia", 0.0)),
+                    rights=str(rights),
+                    rights_price=str(price),
                     previous_close=str(round(float(before["close"].iloc[-1]), decimals)),
                     previous_close_date=previous.date(),
                 ).multiplier(decimals)
@@ -1188,7 +1264,10 @@ class EasyTdxProvider(DataProvider):
         types: Union[str, List[str]] = "stock",
         date: Optional[Union[str, datetime]] = None,
     ) -> pd.DataFrame:
-        """获取证券列表；online 模式依赖 easy_tdx quotes-list 能力。"""
+        """获取证券列表，将通达信原始行的接纳和排除计数写入结果属性。
+
+        作者：BruceLee
+        """
         _ = date
         if self._use_stub:
             return self._stub_all_securities(types)
@@ -1200,22 +1279,80 @@ class EasyTdxProvider(DataProvider):
             return pd.DataFrame()
         type_list = [types] if isinstance(types, str) else list(types or [])
         rows = []
+        received_count = 0
+        excluded_reasons = Counter()
         categories = self._resolve_categories(type_list)
+        page_size = 5000
+        max_pages = 20
+        complete = True
+        import inspect
+
+        try:
+            params = inspect.signature(getter).parameters
+            has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            accepts_start = has_kwargs or "start" in params
+            accepts_count = has_kwargs or "count" in params
+        except (TypeError, ValueError):
+            accepts_start, accepts_count = False, True
+
         for category, label in categories:
-            # 经 _call 统一处理：失败先重置连接；不再吞异常返回残缺列表。
-            try:
-                raw = self._call("get_stock_quotes_list", category, count=5000)
-            except TypeError:
-                raw = self._call("get_stock_quotes_list", category)
-            df = pd.DataFrame(raw)
-            if df.empty:
-                continue
+            # 经 _call 统一处理：失败先重置连接；支持 start 时分页取至耗尽，不因 5000 上限静默截断。
+            frames = []
+            offset = 0
+            for page_index in range(max_pages):
+                call_kwargs = {}
+                if accepts_start:
+                    call_kwargs["start"] = offset
+                if accepts_count:
+                    call_kwargs["count"] = page_size
+                try:
+                    raw = self._call("get_stock_quotes_list", category, **call_kwargs)
+                except TypeError:
+                    if not call_kwargs:
+                        raise
+                    raw = self._call("get_stock_quotes_list", category)
+                    page_df = pd.DataFrame(raw)
+                    frames.append(page_df)
+                    if len(page_df) >= page_size:
+                        complete = False
+                    break
+                page_df = pd.DataFrame(raw)
+                if page_df.empty:
+                    break
+                frames.append(page_df)
+                if not accepts_start:
+                    if len(page_df) >= page_size:
+                        complete = False
+                    break
+                if len(page_df) < page_size:
+                    break
+                offset += len(page_df)
+                if page_index == max_pages - 1:
+                    complete = False
+            df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+            received_count += len(df)
             for _, row in df.iterrows():
-                code = str(row.get("code", "")).strip()
-                if not code:
+                market = row.get("market")
+                code = str(row.get("code", ""))
+                # 缺失市场可能使 pandas 将整列提升为浮点数，仍按原值核对市场。
+                if (
+                    not isinstance(market, (int, float, np.integer, np.floating))
+                    or isinstance(market, bool)
+                    or market not in _MARKET_TO_SUFFIX
+                ):
+                    excluded_reasons["unknown_market"] += 1
                     continue
-                market = int(row.get("market", _MARKET_SZ) or _MARKET_SZ)
-                jq_code = self.tdx_to_jq(market, code)
+                if not re.fullmatch(r"\d{6}", code, re.ASCII):
+                    excluded_reasons["invalid_code"] += 1
+                    continue
+                if label == "index":
+                    if market == _MARKET_BJ:
+                        excluded_reasons["non_sh_sz_index"] += 1
+                        continue
+                    if code.startswith(("880", "881")):
+                        excluded_reasons["tdx_custom_index"] += 1
+                        continue
+                jq_code = f"{code}.{_MARKET_TO_SUFFIX[market]}"
                 rows.append(
                     {
                         "code": jq_code,
@@ -1226,9 +1363,20 @@ class EasyTdxProvider(DataProvider):
                         "type": label,
                     }
                 )
-        if not rows:
-            return pd.DataFrame(columns=["display_name", "name", "start_date", "end_date", "type"])
-        return pd.DataFrame(rows).drop_duplicates(subset=["code"]).set_index("code")
+        if rows:
+            result = pd.DataFrame(rows).drop_duplicates(subset=["code"]).set_index("code")
+            if len(rows) > len(result):
+                excluded_reasons["duplicate_code"] = len(rows) - len(result)
+        else:
+            result = pd.DataFrame(columns=["display_name", "name", "start_date", "end_date", "type"])
+        result.attrs["security_list_audit"] = {
+            "received_count": received_count,
+            "accepted_count": len(result),
+            "excluded_count": received_count - len(result),
+            "excluded_reasons": dict(excluded_reasons),
+            "complete": complete,
+        }
+        return result
 
     def _resolve_categories(self, types: List[str]) -> List[Tuple[Any, str]]:
         """根据请求类型解析 easy_tdx 分类枚举或保守整数。"""
@@ -1289,59 +1437,69 @@ class EasyTdxProvider(DataProvider):
         start_date: Optional[Union[str, datetime]] = None,
         end_date: Optional[Union[str, datetime]] = None,
     ) -> List[Dict[str, Any]]:
-        """输入证券和日期范围，返回标准除权除息事件；复用原缓存，读取失败抛错而非返回无分红。"""
+        """输入证券代码及可选除权日闭区间，返回引擎使用的权益事件列表。
+
+        持仓系数仅计免费送转。查询复用事件缓存，SDK 读取失败抛出 RuntimeError，
+        日期、证券标识或权益数值无效，以及遇到无法核验的扩缩股时抛出 ValueError。
+        """
         if self._use_stub:
             return []
-        start_ts = self._format_timestamp(start_date)
-        end_ts = self._format_timestamp(end_date)
-        records_df = self._fetch_xdxr_events(security)
-        if records_df.empty:
-            return []
-        if "category" in records_df.columns:
-            records_df = records_df[records_df["category"] == 1]
         result = []
-        for _, rec in records_df.iterrows():
-            event_date = self._record_date(rec)
-            if event_date is None:
-                continue
-            if start_ts is not None and pd.Timestamp(event_date) < start_ts.normalize():
-                continue
-            if end_ts is not None and pd.Timestamp(event_date) > end_ts.normalize():
-                continue
-            split = self._as_float(rec.get("songzhuangu", 0.0), 0.0) + self._as_float(
-                rec.get("peigu", 0.0), 0.0
-            )
+        for day, _, (cash, _, rights, price, scale) in self._iter_xdxr_actions(
+            security, start_date, end_date
+        ):
             result.append(
                 {
                     "security": security,
-                    "date": event_date,
-                    "scale_factor": 1.0 + split,
-                    "bonus_pre_tax": self._as_float(rec.get("fenhong", 0.0), 0.0),
+                    "date": day,
+                    "scale_factor": scale,
+                    "bonus_pre_tax": cash,
                     "per_base": 1.0,
+                    "rights_issue_ratio": rights,
+                    "rights_issue_price": price,
                 }
             )
         return result
 
-    @staticmethod
-    def _record_date(record: Any) -> Optional[Date]:
-        """从 easy_tdx 除权记录对象中提取日期。"""
-        if hasattr(record, "get"):
-            raw_date = record.get("date")
-            if raw_date is not None:
-                try:
-                    return pd.Timestamp(raw_date).date()
-                except Exception:
-                    return None
-        try:
-            return Date(int(record.year), int(record.month), int(record.day))
-        except Exception:
-            raw_date = getattr(record, "date", None)
-            if raw_date is None:
-                return None
-            try:
-                return pd.Timestamp(raw_date).date()
-            except Exception:
-                return None
+    def get_corporate_actions_detail(
+        self, security: str, start_date=None, end_date=None
+    ) -> pd.DataFrame:
+        """输入证券代码与可选除权日闭区间，返回每股或每份权益明细表。
+
+        送转比例合计保存在送股比例字段，无法拆分的转增字段为 None。
+        未命中缓存时执行只读查询。SDK 读取失败抛出 RuntimeError；日期、证券标识
+        或权益数值无效，以及遇到无法核验的扩缩股时抛出 ValueError。
+        """
+        if self._use_stub:
+            return pd.DataFrame(columns=CORPORATE_ACTION_COLUMNS)
+        code = self.tdx_to_jq(*self.jq_to_tdx(security))
+        records = []
+        for day, event, (cash, gift, rights, price, scale) in self._iter_xdxr_actions(
+            code, start_date, end_date
+        ):
+            if cash == gift == rights == 0.0:
+                continue
+            records.append(
+                {
+                    "canonical_code": code,
+                    "action_date": day,
+                    "ex_date": day,
+                    **{
+                        field: None if field not in event or event[field] is None
+                        else self._xdxr_date(event[field])
+                        for field in ("announcement_date", "record_date", "payment_date")
+                    },
+                    "action_type": "rights" if rights > 0 else "dividend" if cash > 0 else "split",
+                    "bonus_pre_tax": cash,
+                    "share_bonus_ratio": gift,
+                    "share_transfer_ratio": None,
+                    "rights_issue_ratio": rights,
+                    "rights_issue_price": price,
+                    "scale_factor": scale,
+                    "source_name": self.name,
+                }
+            )
+        return pd.DataFrame.from_records(records, columns=CORPORATE_ACTION_COLUMNS)
 
     def get_security_info(
         self,

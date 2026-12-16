@@ -1,7 +1,41 @@
+"""数据提供者基础接口与权益明细列约定。
+
+作者：BruceLee
+职责：定义各数据源对数据 API 提供的公共接口。
+输入：证券、交易日期及查询参数。
+输出：行情、证券元数据和权益事实的接口约定。
+上下游：数据 API 经由这些接口调用具体数据提供者。
+环境约定：本模块不初始化外部数据连接。
+"""
+
 from abc import ABC, abstractmethod
+from decimal import Decimal
 from typing import Union, List, Optional, Dict, Any
 from datetime import datetime
 import pandas as pd
+
+
+CORPORATE_ACTION_COLUMNS = (
+    "canonical_code",
+    "action_date",
+    "ex_date",
+    "announcement_date",
+    "record_date",
+    "payment_date",
+    "action_type",
+    "bonus_pre_tax",
+    "share_bonus_ratio",
+    "share_transfer_ratio",
+    "rights_issue_ratio",
+    "rights_issue_price",
+    "scale_factor",
+    "source_name",
+)
+
+
+def _per_share_from_ten(value) -> float:
+    """输入每十股派息或送转数量，按十进制换算后返回每股浮点值；非法数字抛 InvalidOperation。"""
+    return float(Decimal(str(value)) / Decimal("10"))
 
 
 class DataProvider(ABC):
@@ -11,6 +45,7 @@ class DataProvider(ABC):
     以便在框架内可插拔切换数据来源。
     """
     name: str = "base"
+    strict_query_errors: bool = False
     # 是否要求实时行情必须由 provider 提供（用于 live 模式防止回落到历史数据）
     requires_live_data: bool = False
 
