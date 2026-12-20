@@ -30,6 +30,7 @@ jq = None
 
 from ..core.exceptions import BacktestDataError, FutureDataError
 from ..data.api import _has_strict_query_errors
+from ..data.api import get_call_auction as _data_api_get_call_auction
 from ..data.api import get_data_provider
 from ..data.api import get_extras as _data_api_get_extras
 from ..data.api import get_price as _data_api_get_price
@@ -66,6 +67,12 @@ from .models import (
 )
 from .orders import LimitOrderStyle, MarketOrderStyle, clear_order_queue, get_order_queue
 from .equity_matching import EquityLimitBook
+from .orderbook_matching import (
+    ChinaHistoricalFeeModel,
+    is_star_market,
+    match_call_auction_order,
+    match_orderbook_levels,
+)
 from .scheduler import (
     generate_daily_schedule,
     get_market_periods,
@@ -98,7 +105,7 @@ def api_get_price(*args: Any, **kwargs: Any) -> pd.DataFrame:
 
 from ..utils.env_loader import get_live_trade_config
 from . import pricing
-from .runtime import set_current_engine
+from .runtime import get_current_engine, set_current_engine
 
 _BASE_MARKET_SLIPPAGE = 0.00246
 _DEFAULT_MARKET_BUY_PERCENT = _BASE_MARKET_SLIPPAGE / 2
@@ -107,6 +114,7 @@ _DEFAULT_MARKET_SELL_PERCENT = -_BASE_MARKET_SLIPPAGE / 2
 PRE_MARKET_OFFSET = timedelta(minutes=30)
 
 _TICK_BACKTEST_FREQUENCIES: Set[str] = {"tick", "ticks"}
+_FIVE_MINUTE_BACKTEST_FREQUENCIES: Set[str] = {"5m", "5min", "5minute"}
 
 
 def _is_tick_frequency(frequency: Any) -> bool:
@@ -122,6 +130,19 @@ def _is_tick_frequency(frequency: Any) -> bool:
     return str(frequency or "").strip().lower() in _TICK_BACKTEST_FREQUENCIES
 
 
+def _is_5m_frequency(frequency: Any) -> bool:
+    """判断运行频率是否为 5 分钟 bar 回放。
+
+    Args:
+        frequency: 运行频率字符串。
+
+    Returns:
+        bool: 归一化后落在 5m 频率集合时为 True。
+    """
+
+    return str(frequency or "").strip().lower() in _FIVE_MINUTE_BACKTEST_FREQUENCIES
+
+
 @dataclass
 class _DayRunState:
     """单个交易日回放过程中的可变状态。
@@ -130,11 +151,15 @@ class _DayRunState:
         trade_day: 当前交易日（含时间的调度基准）。
         previous_event_dt: 上一个已执行事件的时刻。
         dividends_applied: 当日权益变动是否已处理，保证只跑一次。
+        am_force_closed: 当日上午 T+0 强制清仓是否已执行。
+        pm_force_closed: 当日下午 T+0 强制清仓是否已执行。
     """
 
     trade_day: datetime
     previous_event_dt: Optional[datetime] = None
     dividends_applied: bool = False
+    am_force_closed: bool = False
+    pm_force_closed: bool = False
 
 
 def _iter_security_code_candidates(security: Optional[str]) -> List[str]:
@@ -278,7 +303,19 @@ class BacktestEngine:
         self._tick_snapshots: Dict[str, TickSnapshot] = {}
         self._tick_day: Optional[date] = None
         self._tick_day_open_prices: Dict[str, float] = {}
+        self._tick_day_limits: Dict[str, Tuple[float, float]] = {}
         self._tick_delivery_started = False
+
+        # 统一研究规则扩展状态（默认不激活，按 set_option 显式启用）
+        self._historical_fee_model = ChinaHistoricalFeeModel()
+        self._pending_sell_proceeds: List[Tuple[datetime, float]] = []
+        self._pending_dividend_receivables: List[Dict[str, Any]] = []
+        self._tick_frame_consumed: Dict[Tuple[str, float], Dict[float, float]] = {}
+        self._tick_halt_cooldown_until: Dict[str, datetime] = {}
+        self._delayed_tick_orders: List[Tuple[datetime, Order]] = []
+        self._call_auction_orders: List[Order] = []
+        self._pre_continuous_orders: List[Tuple[datetime, Order]] = []
+        self._call_auction_indicative_volume: Dict[str, float] = {}
 
     @staticmethod
     def _amount_from_value(value: float, price: float) -> int:
@@ -341,8 +378,13 @@ class BacktestEngine:
                 # 注入全局变量和函数
                 self._inject_globals(strategy_module)
 
-                # 加载模块
-                spec.loader.exec_module(strategy_module)
+                # 加载模块（临时绑定当前引擎，使策略顶层代码也能解析同目录 assets/）
+                prev_engine = get_current_engine()
+                set_current_engine(self)
+                try:
+                    spec.loader.exec_module(strategy_module)
+                finally:
+                    set_current_engine(prev_engine)
 
                 # 获取策略函数
                 self.initialize_func = getattr(strategy_module, "initialize", None)
@@ -397,11 +439,13 @@ class BacktestEngine:
         from ..research.io import read_file as _read_file
         from ..research.io import write_file as _write_file
         from ..utils.strategy_helpers import prettytable_print_df, print_portfolio_info
+        from .api import get_asset_dir as _get_asset_dir
         from .api import get_current_tick as _get_current_tick
         from .api import get_open_orders as _get_open_orders
         from .api import get_orders as _get_orders
         from .api import get_trades as _get_trades
         from .api import require_data_capabilities as _require_data_capabilities
+        from .api import resolve_asset_path as _resolve_asset_path
         from .api import subscribe as _subscribe
         from .api import unsubscribe as _unsubscribe
         from .api import unsubscribe_all as _unsubscribe_all
@@ -465,9 +509,11 @@ class BacktestEngine:
         module.FixedSlippage = FixedSlippage
         module.PriceRelatedSlippage = PriceRelatedSlippage
         module.StepRelatedSlippage = StepRelatedSlippage
-        # 研究文件读写
+        # 研究文件读写与策略资源目录
         module.read_file = _read_file
         module.write_file = _write_file
+        module.get_asset_dir = _get_asset_dir
+        module.resolve_asset_path = _resolve_asset_path
 
         # Tick 订阅 API
         module.subscribe = _subscribe
@@ -526,6 +572,11 @@ class BacktestEngine:
         module.attribute_history = wrapped_api.attribute_history
         module.get_bars = wrapped_api.get_bars
         module.get_ticks = wrapped_api.get_ticks
+        module.get_call_auction = wrapped_api.get_call_auction
+        module.get_valuation = wrapped_api.get_valuation
+        module.get_fundamentals_pit = wrapped_api.get_fundamentals_pit
+        module.get_industry_history = wrapped_api.get_industry_history
+        module.get_macro_series = wrapped_api.get_macro_series
         module.get_current_tick = wrapped_api.get_current_tick
         module.get_current_data = wrapped_api.get_current_data
         module.get_extras = wrapped_api.get_extras
@@ -557,7 +608,8 @@ class BacktestEngine:
         module.pd = pd
         # 注入标准库与常用模块
         module.math = _math
-        module.datetime = _datetime
+        if not isinstance(getattr(module, "datetime", None), type):
+            module.datetime = _datetime
         module.time = _time
         module.random = _random
         module.talib = _talib
@@ -590,6 +642,11 @@ class BacktestEngine:
         jq_mod.attribute_history = wrapped_api.attribute_history
         jq_mod.get_bars = wrapped_api.get_bars
         jq_mod.get_ticks = wrapped_api.get_ticks
+        jq_mod.get_call_auction = wrapped_api.get_call_auction
+        jq_mod.get_valuation = wrapped_api.get_valuation
+        jq_mod.get_fundamentals_pit = wrapped_api.get_fundamentals_pit
+        jq_mod.get_industry_history = wrapped_api.get_industry_history
+        jq_mod.get_macro_series = wrapped_api.get_macro_series
         jq_mod.get_current_data = wrapped_api.get_current_data
         jq_mod.get_extras = wrapped_api.get_extras
         jq_mod.get_fundamentals = wrapped_api.get_fundamentals
@@ -628,9 +685,11 @@ class BacktestEngine:
         jq_mod.FixedSlippage = FixedSlippage
         jq_mod.PriceRelatedSlippage = PriceRelatedSlippage
         jq_mod.StepRelatedSlippage = StepRelatedSlippage
-        # 研究文件读写
+        # 研究文件读写与策略资源目录
         jq_mod.read_file = _read_file
         jq_mod.write_file = _write_file
+        jq_mod.get_asset_dir = _get_asset_dir
+        jq_mod.resolve_asset_path = _resolve_asset_path
         # 订单 API（保持从 jqdata 导入的兼容写法）
         jq_mod.order = order
         jq_mod.order_value = order_value
@@ -1139,7 +1198,235 @@ class BacktestEngine:
             set_current_engine(self)
         except Exception:
             pass
+        self._update_current_time_release_proceeds(current_dt)
         log.set_strategy_time(current_dt)
+
+    @staticmethod
+    def _parse_cutoff_time(raw: Any) -> Optional[Time]:
+        """将 T+0 强平配置中的时间字符串或 time 对象解析为 Time。
+
+        Args:
+            raw: 时间字符串（如 '11:29:00' 或 '14:56'）或 datetime.time 对象。
+
+        Returns:
+            Optional[Time]: 解析成功返回 Time，否则返回 None。
+        """
+        if raw is None:
+            return None
+        if isinstance(raw, Time):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            for fmt in ("%H:%M:%S", "%H:%M"):
+                try:
+                    return datetime.strptime(text, fmt).time()
+                except ValueError:
+                    continue
+        return None
+
+    def _get_t0_force_close_cutoffs(self) -> Tuple[Optional[Time], Optional[Time]]:
+        """解析 set_option('t0_intraday_force_close', ...) 配置的午盘与尾盘强平时间。
+
+        Returns:
+            Tuple[Optional[Time], Optional[Time]]: (am_cutoff, pm_cutoff)。
+        """
+        cfg = get_settings().options.get("t0_intraday_force_close")
+        if not cfg:
+            return None, None
+        if cfg is True:
+            return Time(11, 29, 0), Time(14, 56, 0)
+        if isinstance(cfg, dict):
+            return (
+                self._parse_cutoff_time(cfg.get("am_cutoff")),
+                self._parse_cutoff_time(cfg.get("pm_cutoff")),
+            )
+        return None, None
+
+    @staticmethod
+    def _is_outside_continuous_window(current_dt: datetime) -> bool:
+        """判断分钟/5m 撮合时刻是否落在非连续竞价保护窗内（09:31 首分钟或 14:58-15:00 收盘集合竞价）。
+
+        Args:
+            current_dt: 当前回放时刻。
+
+        Returns:
+            bool: 落在跳过窗内返回 True，否则返回 False。
+        """
+        t = current_dt.time()
+        if Time(9, 31, 0) <= t < Time(9, 32, 0):
+            return True
+        if Time(14, 58, 0) <= t <= Time(15, 0, 0):
+            return True
+        return False
+
+    def _credit_sell_proceeds(self, proceeds: float, current_dt: datetime) -> None:
+        """在启用 sell_proceeds_next_bar 时暂存卖出净回款至 locked_cash，待下一时刻释放。
+
+        Args:
+            proceeds: 卖出净回款金额（已扣佣金与税费）。
+            current_dt: 卖出成交时刻。
+        """
+        amount = self._round_equity_cash(proceeds)
+        if amount <= 0:
+            return
+        self._pending_sell_proceeds.append((current_dt, amount))
+        self.context.portfolio.locked_cash += amount
+
+    def _update_current_time_release_proceeds(
+        self, current_dt: Optional[datetime], *, force_all: bool = False
+    ) -> None:
+        """将已跨过成交时刻的卖出待释放资金从 locked_cash 划回 available_cash。
+
+        Args:
+            current_dt: 当前推进到的回放时刻。
+            force_all: True 时无条件释放全部暂存回款（用于收盘或新交易日开始）。
+        """
+        if not self._pending_sell_proceeds or self.context is None:
+            return
+        remaining: List[Tuple[datetime, float]] = []
+        released = 0.0
+        for trade_dt, amount in self._pending_sell_proceeds:
+            if force_all or (current_dt is not None and current_dt > trade_dt):
+                released += amount
+            else:
+                remaining.append((trade_dt, amount))
+        if released > 0:
+            self._pending_sell_proceeds = remaining
+            portfolio = self.context.portfolio
+            portfolio.locked_cash = max(0.0, self._round_equity_cash(portfolio.locked_cash - released))
+            portfolio.available_cash = self._round_equity_cash(portfolio.available_cash + released)
+            portfolio.update_value()
+
+    def _calculate_equity_fees(
+        self,
+        *,
+        security: str,
+        is_buy: bool,
+        notional: float,
+        shares: int,
+        trade_date: Optional[date] = None,
+        sec_info: Optional[Dict[str, Any]] = None,
+        commission_rate: Optional[float] = None,
+        min_commission: Optional[float] = None,
+        open_tax_rate: Optional[float] = None,
+        close_tax_rate: Optional[float] = None,
+        prev_cumulative_notional: float = 0.0,
+        prev_cumulative_commission: float = 0.0,
+    ) -> Tuple[float, float, Optional[Dict[str, float]]]:
+        """计算股票/ETF 佣金与税费；启用 historical_china_fees 时按中国历史税费规则精确计算。
+
+        Args:
+            security: 标的代码。
+            is_buy: True 为买入，False 为卖出。
+            notional: 成交金额。
+            shares: 成交股数。
+            trade_date: 交易日期，缺省取上下文当前日。
+            sec_info: 可选证券元数据，用于区分股票与 ETF/基金。
+            commission_rate: 覆盖佣金率。
+            min_commission: 覆盖最低佣金。
+            open_tax_rate: 非历史税费模式下的买入税率。
+            close_tax_rate: 非历史税费模式下的卖出税率。
+            prev_cumulative_notional: 母单当日已累计成交额。
+            prev_cumulative_commission: 母单当日已收取累计佣金。
+
+        Returns:
+            Tuple[float, float, Optional[Dict[str, float]]]: (佣金, 税费合计, 历史税费拆分明细或 None)。
+        """
+        settings = get_settings()
+        decimals = settings.options.get("equity_cash_decimals", 2)
+        if settings.options.get("historical_china_fees"):
+            day = trade_date or (
+                self.context.current_dt.date()
+                if self.context is not None and self.context.current_dt is not None
+                else date.today()
+            )
+            info = sec_info if sec_info is not None else {}
+            if not info:
+                try:
+                    info = get_security_info(security) or {}
+                except Exception:
+                    info = {}
+            category = self._infer_security_category(security, info)
+            sec_type = "fund" if category in ("fund", "money_market_fund") else "stock"
+            order_cost = self._get_order_cost_config(security)
+            rate = (
+                commission_rate
+                if commission_rate is not None
+                else (
+                    (order_cost.open_commission if is_buy else order_cost.close_commission)
+                    if order_cost
+                    else 0.0003
+                )
+            )
+            min_comm = (
+                min_commission
+                if min_commission is not None
+                else (order_cost.min_commission if order_cost else 5.0)
+            )
+            breakdown = self._historical_fee_model.calculate(
+                security=security,
+                trade_date=day,
+                is_buy=is_buy,
+                notional=notional,
+                shares=shares,
+                security_type=sec_type,
+                prev_cumulative_notional=prev_cumulative_notional,
+                prev_cumulative_commission=prev_cumulative_commission,
+                commission_rate=rate,
+                min_commission=min_comm,
+                round_decimals=decimals,
+            )
+            return (
+                breakdown.commission,
+                breakdown.tax,
+                {
+                    "commission": breakdown.commission,
+                    "stamp_duty": breakdown.stamp_duty,
+                    "transfer_fee": breakdown.transfer_fee,
+                    "total_fee": breakdown.total_fee,
+                },
+            )
+
+        rate = float(commission_rate if commission_rate is not None else 0.0003)
+        min_comm = float(min_commission if min_commission is not None else 5.0)
+        tax_rate = (
+            float(open_tax_rate if open_tax_rate is not None else 0.0)
+            if is_buy
+            else float(close_tax_rate if close_tax_rate is not None else 0.001)
+        )
+        comm = self._round_equity_cash(max(notional * rate, min_comm)) if notional > 0 else 0.0
+        tax = self._round_equity_cash(notional * tax_rate) if notional > 0 else 0.0
+        return comm, tax, None
+
+    def is_5m_backtest(self) -> bool:
+        """返回当前回测是否以 5 分钟 bar 频率运行。
+
+        Returns:
+            bool: frequency 归一化后属于 5m 频率时为 True。
+        """
+        return _is_5m_frequency(self.frequency)
+
+    @staticmethod
+    def _generate_5m_bar_points(
+        day_date: date, market_periods: Sequence[Tuple[Time, Time]]
+    ) -> List[datetime]:
+        """生成单个交易日内标准 5m bar 结束时间列表（默认 48 根：09:35..11:30, 13:05..15:00）。
+
+        Args:
+            day_date: 交易日自然日。
+            market_periods: 当日交易时段列表。
+
+        Returns:
+            List[datetime]: 升序 5 分钟 bar 时间戳列表。
+        """
+        points: List[datetime] = []
+        for start, end in market_periods:
+            cursor = datetime.combine(day_date, start) + timedelta(minutes=5)
+            end_dt = datetime.combine(day_date, end)
+            while cursor <= end_dt:
+                points.append(cursor)
+                cursor += timedelta(minutes=5)
+        return points
 
     @staticmethod
     def _is_trading_time(current_dt: datetime, market_periods: Sequence[Tuple[Time, Time]]) -> bool:
@@ -1174,8 +1461,21 @@ class BacktestEngine:
         timeline_set.add(open_dt)
         timeline_set.add(close_dt)
 
+        bar_5m_points: Set[datetime] = set()
+        if self.is_5m_backtest():
+            bar_5m_points = set(self._generate_5m_bar_points(day_date, market_periods))
+            timeline_set.update(bar_5m_points)
+
+        am_cutoff, pm_cutoff = self._get_t0_force_close_cutoffs()
+        for cutoff in (am_cutoff, pm_cutoff):
+            if cutoff is not None:
+                timeline_set.add(datetime.combine(day_date, cutoff))
+
+        if self.is_tick_backtest() and get_settings().options.get("tick_call_auction_queue"):
+            timeline_set.add(datetime.combine(day_date, Time(9, 25, 0)))
+
         scheduled_points = set(timeline_set)
-        if not self.is_tick_backtest():
+        if not self.is_tick_backtest() and not self.is_5m_backtest():
             # 只为已有挂单补撮合时钟，不增加策略回调或预取未来行情。
             for start, end in market_periods:
                 point = datetime.combine(day_date, start) + timedelta(minutes=1)
@@ -1190,16 +1490,20 @@ class BacktestEngine:
             "open_dt": open_dt,
             "close_dt": close_dt,
             "market_periods": market_periods,
+            "bar_5m_points": bar_5m_points,
         }
 
         if self.is_tick_backtest():
             self._run_tick_timeline(timeline=timeline, state=state, **anchors)
+            self._expire_delayed_tick_orders()
+            self._update_current_time_release_proceeds(None, force_all=True)
             return
 
         for current_dt in timeline:
             if current_dt not in scheduled_points and not self._equity_limit_book.pending:
                 continue
             self._execute_time_point(current_dt, state=state, **anchors)
+        self._update_current_time_release_proceeds(None, force_all=True)
 
     def _execute_time_point(
         self,
@@ -1212,6 +1516,7 @@ class BacktestEngine:
         market_periods: Sequence[Tuple[Time, Time]],
         state: _DayRunState,
         tick_snapshot: Optional[TickSnapshot] = None,
+        bar_5m_points: Optional[Set[datetime]] = None,
     ) -> None:
         """执行时间轴上的单个时刻。
 
@@ -1224,6 +1529,7 @@ class BacktestEngine:
             market_periods: 当日交易时段。
             state: 当日回放状态，跨时刻携带时钟与分红标记。
             tick_snapshot: 本时刻投递的 tick 快照；非 tick 事件时为 None。
+            bar_5m_points: 5m 回测模式下的当日 48 根 5m bar 时刻集合。
 
         无返回，更新当日回放状态。严格数据源的盘前权益处理异常原样传播。
         """
@@ -1244,10 +1550,21 @@ class BacktestEngine:
 
         # 调度与逐笔行情是不同事件，同刻行情不能再次触发已运行的任务。
         tasks = schedule_map.get(current_dt, []) if tick_snapshot is None else []
+        is_5m_handle_bar = bool(
+            self.is_5m_backtest()
+            and tick_snapshot is None
+            and bar_5m_points
+            and current_dt in bar_5m_points
+        )
+        should_run_handle_data = bool(
+            self.handle_data_func
+            and tick_snapshot is None
+            and (is_5m_handle_bar if self.is_5m_backtest() else current_dt == open_dt)
+        )
         has_callback = bool(tasks) or (
             tick_snapshot is None
             and (
-                (current_dt == open_dt and self.handle_data_func)
+                should_run_handle_data
                 or (current_dt == close_dt and self.after_trading_end_func)
             )
         )
@@ -1264,6 +1581,20 @@ class BacktestEngine:
                 and self._is_trading_time(current_dt, market_periods)):
             # 已挂单先按刚结束的分钟撮合，策略回调应看到本分钟成交后的持仓。
             self._process_orders(current_dt)
+        if self.is_tick_backtest() and get_settings().options.get("tick_call_auction_queue"):
+            if self._call_auction_orders and current_dt.time() >= Time(9, 25, 0):
+                # 到达或跨过 09:25:00 时先完成早盘集合竞价统一撮合
+                self._flush_call_auction_orders(current_dt)
+            if (
+                tick_snapshot is not None
+                and self._pre_continuous_orders
+                and current_dt.time() >= Time(9, 30, 0)
+            ):
+                # 09:30:00 连续竞价首帧先释放早盘静默期/顺延缓冲订单
+                self._flush_pre_continuous_orders(current_dt)
+        if tick_snapshot is not None and self._delayed_tick_orders:
+            # 先处理已到期的延迟 tick 订单，确保策略回调看到最新持仓
+            self._flush_due_tick_orders(current_dt)
         for task in tasks:
             try:
                 log.debug(f"执行定时任务: {task.func.__name__}")
@@ -1289,8 +1620,8 @@ class BacktestEngine:
                 log.error(traceback.format_exc())
             self._raise_if_backtest_data_error()
 
-        # 首笔 tick 可能正好落在开盘时刻，开盘回调只在调度时刻执行一次
-        if current_dt == open_dt and tick_snapshot is None and self.handle_data_func:
+        # 首笔 tick 可能正好落在开盘时刻，开盘回调只在调度时刻执行一次；5m 模式在 48 根 5m bar 触发
+        if should_run_handle_data:
             try:
                 from ..data.api import get_current_data
 
@@ -1317,13 +1648,26 @@ class BacktestEngine:
                 log.error(traceback.format_exc())
             self._raise_if_backtest_data_error()
 
-        # tick 事件自带成交时点，不依赖分钟级交易时段判定
-        if tick_snapshot is not None or self._is_trading_time(current_dt, market_periods):
+        # tick 事件自带成交时点，不依赖分钟级交易时段判定；早盘集合竞价排队窗同样立即登记入队
+        in_call_auction_queue_window = bool(
+            self.is_tick_backtest()
+            and get_settings().options.get("tick_call_auction_queue")
+            and Time(9, 15, 0) <= current_dt.time() < Time(9, 30, 0)
+        )
+        if (
+            tick_snapshot is not None
+            or self._is_trading_time(current_dt, market_periods)
+            or in_call_auction_queue_window
+        ):
             self._raise_if_backtest_data_error()
             self._process_orders(current_dt)
 
+        # T+0 日内午盘/尾盘强制清仓保护（仅显式配置 t0_intraday_force_close 时生效）
+        self._maybe_trigger_t0_force_close(current_dt, state)
+
         if current_dt == close_dt and tick_snapshot is None:
             self._equity_limit_book.expire()
+            self._expire_delayed_tick_orders()
 
         if current_dt == close_dt and tick_snapshot is None and self.after_trading_end_func:
             try:
@@ -1392,6 +1736,7 @@ class BacktestEngine:
         close_dt: datetime,
         market_periods: Sequence[Tuple[Time, Time]],
         state: _DayRunState,
+        bar_5m_points: Optional[Set[datetime]] = None,
     ) -> None:
         """按 min(调度时刻, 下一笔 tick) 合并推进单个交易日。
 
@@ -1403,6 +1748,7 @@ class BacktestEngine:
             close_dt: 收盘时刻。
             market_periods: 当日交易时段。
             state: 当日回放状态。
+            bar_5m_points: 可选 5m 时间点集合（tick 模式下为空）。
 
         Raises:
             TickDataMissingError: 已订阅标的当日取不到 tick。
@@ -1414,6 +1760,7 @@ class BacktestEngine:
             "open_dt": open_dt,
             "close_dt": close_dt,
             "market_periods": market_periods,
+            "bar_5m_points": bar_5m_points,
         }
         day_date = state.trade_day.date()
         self._prepare_tick_day(day_date)
@@ -1431,16 +1778,21 @@ class BacktestEngine:
             self._sync_tick_subscriptions(day_date, next_point)
             index += 1
 
-        # 调度时刻用尽后仍有 tick：说明交易时段配置盖不住行情时段，消费完并提示
+        # 调度时刻用尽后仍有 tick：盘口撮合模式下跳过 15:00 后盘后快照，避免污染收盘时间
         tick_code, tick_dt = self._peek_next_tick()
         if tick_dt is not None:
-            log.warning(
-                f"{day_date.isoformat()} 存在晚于收盘调度时刻 {close_dt} 的 tick，"
-                "请检查交易时段配置"
-            )
-            while tick_code is not None:
-                self._consume_tick_event(tick_code, anchors=anchors, state=state)
-                tick_code, _ = self._peek_next_tick()
+            if get_settings().options.get("tick_orderbook_matching"):
+                while tick_code is not None:
+                    self._tick_streams[tick_code].advance()
+                    tick_code, _ = self._peek_next_tick()
+            else:
+                log.warning(
+                    f"{day_date.isoformat()} 存在晚于收盘调度时刻 {close_dt} 的 tick，"
+                    "请检查交易时段配置"
+                )
+                while tick_code is not None:
+                    self._consume_tick_event(tick_code, anchors=anchors, state=state)
+                    tick_code, _ = self._peek_next_tick()
 
     def _consume_tick_event(
         self,
@@ -1462,9 +1814,601 @@ class BacktestEngine:
         if snapshot is None:
             return
         self._tick_delivery_started = True
+        is_first_tick_for_code = tick_code not in self._tick_snapshots
         self._tick_snapshots[tick_code] = snapshot
+        settings = get_settings()
+        if (
+            settings.options.get("tick_call_auction_queue")
+            and Time(9, 15, 0) <= snapshot.datetime.time() < Time(9, 25, 0)
+            and float(snapshot.volume or 0.0) > 0.0
+        ):
+            self._call_auction_indicative_volume[tick_code] = float(snapshot.volume)
+        if settings.options.get("tick_orderbook_matching") and snapshot.datetime.time() >= Time(
+            9, 30, 0
+        ):
+            halt_gap = float(settings.options.get("tick_halt_gap_seconds", 0.0) or 0.0)
+            cooldown_sec = float(settings.options.get("tick_halt_cooldown_seconds", 0.0) or 0.0)
+            late_open_min = float(settings.options.get("tick_late_open_halt_minutes", 15.0) or 0.0)
+            is_late_open_reopen = False
+            if is_first_tick_for_code and late_open_min > 0:
+                open_anchor = datetime(
+                    snapshot.datetime.year,
+                    snapshot.datetime.month,
+                    snapshot.datetime.day,
+                    9,
+                    30,
+                    0,
+                )
+                if (snapshot.datetime - open_anchor).total_seconds() >= late_open_min * 60.0:
+                    is_late_open_reopen = True
+            if halt_gap > 0 and cooldown_sec > 0 and (
+                snapshot.gap_seconds >= halt_gap or is_late_open_reopen
+            ):
+                self._tick_halt_cooldown_until[tick_code] = snapshot.datetime + timedelta(
+                    seconds=cooldown_sec
+                )
         self._execute_time_point(snapshot.datetime, state=state, tick_snapshot=snapshot, **anchors)
         self._sync_tick_subscriptions(state.trade_day.date(), snapshot.datetime)
+
+    def _flush_due_tick_orders(self, current_dt: datetime) -> None:
+        """把已到期的延迟 tick 订单释放回订单队列并立即撮合。
+
+        Args:
+            current_dt: 当前回放时刻。
+        """
+        if not self._delayed_tick_orders:
+            return
+        due: List[Order] = []
+        still_waiting: List[Tuple[datetime, Order]] = []
+        for due_dt, queued_order in self._delayed_tick_orders:
+            snap = self._tick_snapshots.get(queued_order.security)
+            if current_dt >= due_dt and snap is not None and snap.datetime >= due_dt:
+                due.append(queued_order)
+            else:
+                still_waiting.append((due_dt, queued_order))
+        if not due:
+            return
+        self._delayed_tick_orders = still_waiting
+        from .orders import _enqueue_order
+
+        for queued_order in due:
+            if not isinstance(queued_order.extra, dict):
+                queued_order.extra = {}
+            queued_order.extra["_tick_delay_released"] = True
+            _enqueue_order(queued_order)
+        self._process_orders(current_dt)
+
+    def _expire_delayed_tick_orders(self) -> None:
+        """日终取消所有尚未到期的延迟 tick、早盘集合竞价与静默期缓冲订单。"""
+        if self._delayed_tick_orders:
+            for _, queued_order in self._delayed_tick_orders:
+                if queued_order.status in (OrderStatus.open, OrderStatus.new):
+                    queued_order.status = OrderStatus.canceled
+                    if not isinstance(queued_order.extra, dict):
+                        queued_order.extra = {}
+                    queued_order.extra["cancel_reason"] = "day_expired"
+            self._delayed_tick_orders.clear()
+        if self._call_auction_orders:
+            for queued_order in self._call_auction_orders:
+                if queued_order.status in (OrderStatus.open, OrderStatus.new):
+                    queued_order.status = OrderStatus.canceled
+                    if not isinstance(queued_order.extra, dict):
+                        queued_order.extra = {}
+                    queued_order.extra["cancel_reason"] = "day_expired"
+            self._call_auction_orders.clear()
+        if self._pre_continuous_orders:
+            for _, queued_order in self._pre_continuous_orders:
+                if queued_order.status in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+                    prev_filled = int(getattr(queued_order, "filled", 0) or 0)
+                    queued_order.status = (
+                        OrderStatus.partly_canceled if prev_filled > 0 else OrderStatus.canceled
+                    )
+                    if not isinstance(queued_order.extra, dict):
+                        queued_order.extra = {}
+                    queued_order.extra["cancel_reason"] = "day_expired"
+            self._pre_continuous_orders.clear()
+
+    def _resolve_call_auction_quote(
+        self, code: str, day: date, auction_dt: datetime
+    ) -> Tuple[Optional[float], float, float, float, str]:
+        """解析标的当日 09:25 开盘集合竞价清盘价、成交量与涨跌停价。
+
+        优先读取官方 ``get_call_auction(code, day, day)`` 数据；若无官方表或无有效记录，
+        回退至该标的当日 ``>= 09:25:00`` 首帧真实 tick 的 ``current`` 与 ``volume``。
+
+        Args:
+            code: 标的代码。
+            day: 交易日自然日。
+            auction_dt: 当日 09:25:00 时刻。
+
+        Returns:
+            Tuple[Optional[float], float, float, float, str]:
+                (清盘开盘价或 None, 集合竞价成交量, 涨停价, 跌停价, 数据来源标记)。
+        """
+        day_str = day.isoformat()
+        day_hi, day_lo = self._tick_day_limits.get(code, (0.0, 0.0))
+        open_price: Optional[float] = None
+        auction_volume = 0.0
+        high_limit = float(day_hi or 0.0)
+        low_limit = float(day_lo or 0.0)
+        source = "missing"
+
+        # 1. 优先查询官方集合竞价表
+        try:
+            with internal_replay_prefetch():
+                ca_df = _data_api_get_call_auction(code, start_date=day_str, end_date=day_str)
+            if isinstance(ca_df, pd.DataFrame) and not ca_df.empty:
+                sub = ca_df
+                for col in ("code", "canonical_code", "security"):
+                    if col in sub.columns:
+                        matched = sub[sub[col].astype(str) == str(code)]
+                        if not matched.empty:
+                            sub = matched
+                        break
+                if not sub.empty:
+                    row = sub.iloc[-1]
+                    cand_price = self._positive_price_or_none(row.get("current"))
+                    if cand_price is None:
+                        cand_price = self._positive_price_or_none(row.get("open"))
+                    if cand_price is not None:
+                        open_price = cand_price
+                        raw_vol = row.get("volume", 0.0)
+                        try:
+                            vol_val = float(raw_vol)
+                            if math.isfinite(vol_val) and vol_val > 0:
+                                auction_volume = vol_val
+                        except (TypeError, ValueError):
+                            auction_volume = 0.0
+                        hi_cand = self._positive_price_or_none(row.get("high_limit"))
+                        lo_cand = self._positive_price_or_none(row.get("low_limit"))
+                        if hi_cand is not None:
+                            high_limit = hi_cand
+                        if lo_cand is not None:
+                            low_limit = lo_cand
+                        source = "call_auction_table"
+        except Exception as exc:
+            log.debug(f"查询 {code} {day_str} 官方集合竞价失败，回退至首帧 tick: {exc}")
+
+        # 2. 无官方表时，取该标的 >= 09:25:00 首帧真实 tick 的 current 与 volume
+        tick_snap: Optional[TickSnapshot] = None
+        cached_snap = self._tick_snapshots.get(code)
+        if cached_snap is not None and cached_snap.datetime >= auction_dt:
+            tick_snap = cached_snap
+        else:
+            stream = self._tick_streams.get(code)
+            if stream is not None:
+                tick_snap = stream.first_snapshot_at_or_after(auction_dt)
+
+        if open_price is None and tick_snap is not None:
+            cand_price = self._positive_price_or_none(tick_snap.current)
+            if cand_price is not None:
+                open_price = cand_price
+                vol_val = float(tick_snap.volume or 0.0)
+                auction_volume = vol_val if (math.isfinite(vol_val) and vol_val > 0) else 0.0
+                source = "first_tick_at_or_after_0925"
+
+        if tick_snap is not None:
+            if high_limit <= 0 and tick_snap.high_limit > 0:
+                high_limit = float(tick_snap.high_limit)
+            if low_limit <= 0 and tick_snap.low_limit > 0:
+                low_limit = float(tick_snap.low_limit)
+
+        return open_price, auction_volume, high_limit, low_limit, source
+
+    def _flush_call_auction_orders(self, current_dt: datetime) -> None:
+        """在 09:25:00 触发当日早盘集合竞价统一撮合。
+
+        撮合规则：
+        - 优先读取官方 ``get_call_auction`` 清盘价与成交量，缺失时回退至 ``>= 09:25:00`` 首帧真实 tick；
+        - 调用 ``match_call_auction_order``，支持严格穿价、参与率上限、跌停被动买入开关、科创板 200 股；
+        - 同次集合竞价先卖回款不立即复用于同次买单（统一在整批撮合结束后入账，或按
+          ``sell_proceeds_next_bar`` 锁定至下一时刻释放）；
+        - 集成历史税费模型（``historical_china_fees``）；
+        - 未成交限价余量按 ``tick_call_auction_unfilled_action``（``'cancel'`` 或 ``'continuous'``）处理。
+
+        Args:
+            current_dt: 触发时刻（通常为当日 09:25:00）。
+        """
+        if not self._call_auction_orders:
+            return
+        queued_orders = list(self._call_auction_orders)
+        self._call_auction_orders.clear()
+
+        settings = get_settings()
+        portfolio = self.context.portfolio
+        day = current_dt.date()
+        auction_dt = datetime.combine(day, Time(9, 25, 0))
+        exec_dt = auction_dt if current_dt >= auction_dt else current_dt
+        continuous_open_dt = datetime.combine(day, Time(9, 30, 0))
+
+        strict_crossing = bool(settings.options.get("tick_call_auction_strict_crossing", True))
+        raw_cap = settings.options.get("tick_call_auction_clear_cap_ratio")
+        clear_cap_ratio: Optional[float] = None
+        if raw_cap is not None:
+            try:
+                cap_f = float(raw_cap)
+                if math.isfinite(cap_f) and cap_f >= 0.0:
+                    clear_cap_ratio = cap_f
+            except (TypeError, ValueError):
+                clear_cap_ratio = None
+        passive_limit_down = bool(
+            settings.options.get("tick_call_auction_passive_limit_down", False)
+        )
+        unfilled_action = str(
+            settings.options.get("tick_call_auction_unfilled_action", "cancel") or "cancel"
+        ).strip().lower()
+        enforce_star = bool(settings.options.get("enforce_star_min_lot", False))
+        cash_budget = settings.options.get("equity_cash_budget", "fees_included")
+
+        deferred_sell_proceeds = 0.0
+        used_auction_qty: Dict[str, int] = {}
+        quote_cache: Dict[str, Tuple[Optional[float], float, float, float, str]] = {}
+        carryover_reasons = {
+            "limit_not_crossed",
+            "price_at_upper_limit",
+            "price_at_lower_limit",
+            "conservative_limit_down_buy",
+            "participation_cap_zero",
+            "zero_auction_volume",
+        }
+
+        for order in queued_orders:
+            if order.status not in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+                continue
+            if not isinstance(order.extra, dict):
+                order.extra = {}
+
+            code = order.security
+            if code not in quote_cache:
+                quote_cache[code] = self._resolve_call_auction_quote(code, day, auction_dt)
+            open_price, auction_volume, high_limit, low_limit, quote_source = quote_cache[code]
+
+            if open_price is None or not math.isfinite(open_price) or open_price <= 0:
+                order.status = OrderStatus.rejected
+                order.extra["rejection_reason"] = "missing_call_auction_data"
+                order.extra["call_auction_source"] = quote_source
+                continue
+
+            try:
+                sec_info = get_security_info(code) or {}
+            except Exception:
+                sec_info = {}
+
+            amount = self._calculate_order_amount(order, open_price)
+            if amount == 0:
+                order.status = OrderStatus.canceled
+                continue
+            is_buy = amount > 0
+            intended_amount = abs(int(amount))
+            orig_intended_amount = intended_amount
+
+            style_obj = getattr(order, "style", None)
+            limit_price: Optional[float] = None
+            is_limit_order = isinstance(style_obj, LimitOrderStyle)
+            if is_limit_order:
+                limit_price = float(style_obj.price)
+            elif isinstance(style_obj, MarketOrderStyle) and style_obj.limit_price is not None:
+                limit_price = float(style_obj.limit_price)
+
+            order_cost_config = self._get_order_cost_config(code)
+            open_comm_rate = order_cost_config.open_commission if order_cost_config else 0.0003
+            close_comm_rate = order_cost_config.close_commission if order_cost_config else 0.0003
+            open_tax_rate = order_cost_config.open_tax if order_cost_config else 0.0
+            close_tax_rate = order_cost_config.close_tax if order_cost_config else 0.001
+            min_commission = order_cost_config.min_commission if order_cost_config else 5.0
+
+            closeable_amount: Optional[int] = None
+            if not is_buy:
+                pos = portfolio.positions.get(code)
+                if not pos or pos.closeable_amount <= 0:
+                    order.status = OrderStatus.rejected
+                    order.extra["rejection_reason"] = "no_closeable_position"
+                    continue
+                closeable_amount = int(pos.closeable_amount)
+                intended_amount = min(intended_amount, closeable_amount)
+                orig_intended_amount = intended_amount
+            else:
+                # 买入仅能使用批次开始及之前可用现金，绝不复用同次竞价卖单回款
+                available_cash = max(0.0, portfolio.available_cash)
+
+                def _est_buy_need(qty_val: int) -> float:
+                    notional_val = qty_val * open_price
+                    if cash_budget == "notional":
+                        return self._round_equity_cash(notional_val)
+                    fee_val, tax_val, _ = self._calculate_equity_fees(
+                        security=code,
+                        is_buy=True,
+                        notional=notional_val,
+                        shares=qty_val,
+                        trade_date=day,
+                        sec_info=sec_info,
+                        commission_rate=open_comm_rate,
+                        min_commission=min_commission,
+                        open_tax_rate=open_tax_rate,
+                    )
+                    return self._round_equity_cash(notional_val + fee_val + tax_val)
+
+                lo, hi = 0, intended_amount // 100
+                while lo < hi:
+                    mid = (lo + hi + 1) // 2
+                    if _est_buy_need(mid * 100) <= available_cash + 1e-9:
+                        lo = mid
+                    else:
+                        hi = mid - 1
+                intended_amount = lo * 100
+                if intended_amount <= 0:
+                    order.status = OrderStatus.canceled
+                    order.extra["cancel_reason"] = "insufficient_cash"
+                    continue
+
+            # 同标的同次竞价多单共享参与率额度上限
+            prev_used = used_auction_qty.get(code, 0)
+            effective_auc_vol = auction_volume
+            if prev_used > 0 and auction_volume > 0:
+                if clear_cap_ratio is not None and clear_cap_ratio > 0:
+                    effective_auc_vol = max(0.0, auction_volume - float(prev_used) / clear_cap_ratio)
+                else:
+                    effective_auc_vol = max(0.0, auction_volume - float(prev_used))
+
+            result = match_call_auction_order(
+                security=code,
+                is_buy=is_buy,
+                quantity=intended_amount,
+                open_price=open_price,
+                auction_volume=effective_auc_vol,
+                limit_price=limit_price,
+                strict_crossing=strict_crossing,
+                indicative_volume=self._call_auction_indicative_volume.get(code),
+                auction_participation_cap=clear_cap_ratio,
+                high_limit=high_limit if high_limit > 0 else None,
+                low_limit=low_limit if low_limit > 0 else None,
+                conservative_limit_down_buy=not passive_limit_down,
+                enforce_star_min_lot=enforce_star,
+                closeable_amount=closeable_amount,
+            )
+
+            order.extra["call_auction_source"] = quote_source
+            order.extra["call_auction_open_price"] = float(open_price)
+            order.extra["call_auction_volume"] = float(auction_volume)
+
+            if result.filled_quantity <= 0:
+                if (
+                    unfilled_action == "continuous"
+                    and is_limit_order
+                    and result.reject_reason in carryover_reasons
+                ):
+                    order.status = OrderStatus.open
+                    order.extra["call_auction_status"] = "carried_to_continuous"
+                    order.extra["call_auction_reason"] = result.reject_reason
+                    order.extra["deferred_until"] = continuous_open_dt.isoformat()
+                    self._pre_continuous_orders.append((continuous_open_dt, order))
+                elif result.status == "rejected":
+                    order.status = OrderStatus.rejected
+                    order.extra["rejection_reason"] = result.reject_reason or "call_auction_rejected"
+                else:
+                    order.status = OrderStatus.canceled
+                    order.extra["cancel_reason"] = result.reject_reason or "call_auction_canceled"
+                continue
+
+            used_auction_qty[code] = prev_used + int(result.filled_quantity)
+            trade_amount = int(result.filled_quantity)
+            trade_price = float(result.exec_price)
+            trade_value = float(result.total_notional)
+            commission, tax, fee_breakdown = self._calculate_equity_fees(
+                security=code,
+                is_buy=is_buy,
+                notional=trade_value,
+                shares=trade_amount,
+                trade_date=day,
+                sec_info=sec_info,
+                commission_rate=open_comm_rate if is_buy else close_comm_rate,
+                min_commission=min_commission,
+                open_tax_rate=open_tax_rate,
+                close_tax_rate=close_tax_rate,
+            )
+            if fee_breakdown is not None:
+                order.extra["fee_breakdown"] = fee_breakdown
+            avg_cost = trade_price
+
+            if is_buy:
+                total_cost = self._round_equity_cash(trade_value + commission + tax)
+                portfolio.available_cash -= total_cost
+                if code not in portfolio.positions:
+                    portfolio.positions[code] = Position(security=code)
+                position = portfolio.positions[code]
+                prev_amount = int(getattr(position, "total_amount", 0) or 0)
+                position.update_position(trade_amount, trade_price)
+                if prev_amount <= 0:
+                    position.buy_time = exec_dt
+                position.last_buy_time = exec_dt
+                tplus = self._infer_tplus_from_info(sec_info)
+                if tplus == 1:
+                    position.today_buy_t1 = getattr(position, "today_buy_t1", 0) + trade_amount
+                    position.closeable_amount = max(0, position.closeable_amount - trade_amount)
+                position.update_price(trade_price)
+            else:
+                position = portfolio.positions[code]
+                avg_cost = float(getattr(position, "avg_cost", 0.0) or 0.0)
+                sell_proceeds = self._round_equity_cash(trade_value - commission - tax)
+                if settings.options.get("sell_proceeds_next_bar"):
+                    self._credit_sell_proceeds(sell_proceeds, exec_dt)
+                else:
+                    # 同次竞价卖出资金先暂存，整批竞价撮合结束后再入账，禁止同次买单立即复用
+                    deferred_sell_proceeds = self._round_equity_cash(
+                        deferred_sell_proceeds + sell_proceeds
+                    )
+                position.update_position(-trade_amount, trade_price)
+                if position.total_amount == 0:
+                    del portfolio.positions[code]
+                else:
+                    position.update_price(trade_price)
+
+            self._trade_seq += 1
+            self.trades.append(
+                Trade(
+                    order_id=order.order_id,
+                    security=code,
+                    amount=trade_amount if is_buy else -trade_amount,
+                    price=trade_price,
+                    time=exec_dt,
+                    commission=commission,
+                    tax=tax,
+                    trade_id=f"T{self._trade_seq:08d}",
+                )
+            )
+            order.price = trade_price
+            order.filled = trade_amount
+            order.avg_cost = avg_cost
+            order.commission = float(commission + tax)
+            order.extra["fill_price"] = trade_price
+            order.extra["matching_model"] = "tick_call_auction"
+            if result.remaining_quantity == 0:
+                order.amount = trade_amount if is_buy else -trade_amount
+                order.status = OrderStatus.filled
+            elif unfilled_action == "continuous" and is_limit_order:
+                order.amount = orig_intended_amount if is_buy else -orig_intended_amount
+                order.status = OrderStatus.filling
+                order.extra["_carryover_remaining"] = int(result.remaining_quantity)
+                order.extra["_carryover_is_buy"] = bool(is_buy)
+                order.extra["call_auction_status"] = "partial_carried_to_continuous"
+                order.extra["deferred_until"] = continuous_open_dt.isoformat()
+                self._pre_continuous_orders.append((continuous_open_dt, order))
+            else:
+                order.amount = orig_intended_amount if is_buy else -orig_intended_amount
+                order.status = OrderStatus.partly_canceled
+                order.extra["cancel_reason"] = result.reject_reason or "participation_cap_partial"
+
+        if deferred_sell_proceeds > 0:
+            portfolio.available_cash = self._round_equity_cash(
+                portfolio.available_cash + deferred_sell_proceeds
+            )
+        portfolio.update_value()
+
+    def _flush_pre_continuous_orders(self, current_dt: datetime) -> None:
+        """在 09:30:00 连续竞价开盘后释放静默缓冲期与集合竞价顺延订单。
+
+        仅当标的已收到 ``>= due_dt``（至少 ``>= 09:30:00``）的连续竞价真实 tick 快照时释放，
+        避免按 09:26 静止竞价盘口误成交。
+
+        Args:
+            current_dt: 当前回放时刻。
+        """
+        if not self._pre_continuous_orders:
+            return
+        due: List[Order] = []
+        still_waiting: List[Tuple[datetime, Order]] = []
+        for due_dt, queued_order in self._pre_continuous_orders:
+            if queued_order.status not in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+                continue
+            snap = self._tick_snapshots.get(queued_order.security)
+            if current_dt >= due_dt and snap is not None and snap.datetime >= due_dt:
+                due.append(queued_order)
+            else:
+                still_waiting.append((due_dt, queued_order))
+        if not due:
+            self._pre_continuous_orders = still_waiting
+            return
+        self._pre_continuous_orders = still_waiting
+        from .orders import _enqueue_order
+
+        for queued_order in due:
+            if not isinstance(queued_order.extra, dict):
+                queued_order.extra = {}
+            queued_order.extra["_pre_continuous_released"] = True
+            queued_order.extra["_tick_delay_released"] = True
+            _enqueue_order(queued_order)
+        self._process_orders(current_dt)
+
+    def _maybe_trigger_t0_force_close(self, current_dt: datetime, state: _DayRunState) -> None:
+        """在配置的午盘或尾盘截止时刻触发 T+0 日内强制清仓。
+
+        Args:
+            current_dt: 当前回放时刻。
+            state: 当日回放状态，用于保证午盘与尾盘各仅触发一次。
+        """
+        am_cutoff, pm_cutoff = self._get_t0_force_close_cutoffs()
+        if am_cutoff is None and pm_cutoff is None:
+            return
+        now_t = current_dt.time()
+        if am_cutoff is not None and not state.am_force_closed and am_cutoff <= now_t <= Time(11, 30, 59):
+            self._force_close_t0_positions(current_dt, "t0_intraday_am_cutoff")
+            if not self._has_closeable_cash_positions():
+                state.am_force_closed = True
+        if pm_cutoff is not None and not state.pm_force_closed and pm_cutoff <= now_t <= Time(15, 0, 59):
+            self._force_close_t0_positions(current_dt, "t0_intraday_pm_cutoff")
+            if not self._has_closeable_cash_positions():
+                state.pm_force_closed = True
+
+    def _has_closeable_cash_positions(self) -> bool:
+        """检查组合中是否仍有未清空的可卖现金证券持仓。"""
+        portfolio = self.context.portfolio
+        for code, pos in portfolio.positions.items():
+            if not is_futures_security(code) and int(getattr(pos, "closeable_amount", 0) or 0) > 0:
+                return True
+        return False
+
+    def _force_close_t0_positions(self, current_dt: datetime, reason: str) -> None:
+        """强制平仓所有当前可卖的 T+0 现金证券持仓并撤销未到期延迟单，避免跨午休或隔夜。
+
+        Args:
+            current_dt: 当前强平时刻。
+            reason: 强平原因标记（写入订单 extra.force_close_reason）。
+        """
+        if self._delayed_tick_orders:
+            for _, queued_order in self._delayed_tick_orders:
+                if queued_order.status in (OrderStatus.open, OrderStatus.new):
+                    queued_order.status = OrderStatus.canceled
+                    if not isinstance(queued_order.extra, dict):
+                        queued_order.extra = {}
+                    queued_order.extra["cancel_reason"] = reason
+            self._delayed_tick_orders.clear()
+        if self._pre_continuous_orders:
+            for _, queued_order in self._pre_continuous_orders:
+                if queued_order.status in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+                    prev_filled = int(getattr(queued_order, "filled", 0) or 0)
+                    queued_order.status = (
+                        OrderStatus.partly_canceled if prev_filled > 0 else OrderStatus.canceled
+                    )
+                    if not isinstance(queued_order.extra, dict):
+                        queued_order.extra = {}
+                    queued_order.extra["cancel_reason"] = reason
+            self._pre_continuous_orders.clear()
+        portfolio = self.context.portfolio
+        if not portfolio.positions:
+            return
+        # 先撤销同标的未成交挂单，释放冻结可卖股数
+        for oid, pending_order in list(self._equity_limit_book.pending.items()):
+            if not is_futures_security(pending_order.security):
+                self._equity_limit_book.cancel(oid, reason)
+
+        from .orders import _enqueue_order
+        import uuid
+
+        enqueued = False
+        for code, pos in list(portfolio.positions.items()):
+            if is_futures_security(code):
+                continue
+            closeable = int(getattr(pos, "closeable_amount", 0) or 0)
+            if closeable <= 0:
+                continue
+            force_order = Order(
+                order_id=f"fc_{uuid.uuid4().hex[:12]}",
+                security=code,
+                amount=closeable,
+                status=OrderStatus.open,
+                add_time=current_dt,
+                is_buy=False,
+                action="close",
+                style=MarketOrderStyle(),
+                extra={
+                    "force_close_reason": reason,
+                    "_tick_delay_released": True,
+                },
+            )
+            if _enqueue_order(force_order):
+                enqueued = True
+        if enqueued:
+            self._process_orders(current_dt)
 
     def _prepare_tick_day(self, day: date) -> None:
         """为指定交易日预取全部已订阅标的的 tick 事件流。
@@ -1482,6 +2426,13 @@ class BacktestEngine:
         self._tick_streams.clear()
         self._tick_snapshots.clear()
         self._tick_day_open_prices.clear()
+        self._tick_day_limits.clear()
+        self._tick_frame_consumed.clear()
+        self._tick_halt_cooldown_until.clear()
+        self._delayed_tick_orders.clear()
+        self._call_auction_orders.clear()
+        self._pre_continuous_orders.clear()
+        self._call_auction_indicative_volume.clear()
         self._tick_delivery_started = False
         for code in sorted(self._tick_subscriptions):
             self._load_tick_stream(code, day)
@@ -1527,15 +2478,39 @@ class BacktestEngine:
         """首笔投递前预取真实日开盘价；不读取当日收盘等尚未形成的字段。"""
 
         try:
+            want_limits = bool(
+                get_settings().options.get("tick_orderbook_matching")
+                or get_settings().options.get("tick_call_auction_queue")
+            )
             with internal_replay_prefetch():
-                frame = api_get_price(
-                    security=code,
-                    start_date=day,
-                    end_date=day,
-                    frequency="daily",
-                    fields=["open"],
-                    fq="none",
-                )
+                if want_limits:
+                    try:
+                        frame = api_get_price(
+                            security=code,
+                            start_date=day,
+                            end_date=day,
+                            frequency="daily",
+                            fields=["open", "high_limit", "low_limit"],
+                            fq="none",
+                        )
+                    except Exception:
+                        frame = api_get_price(
+                            security=code,
+                            start_date=day,
+                            end_date=day,
+                            frequency="daily",
+                            fields=["open"],
+                            fq="none",
+                        )
+                else:
+                    frame = api_get_price(
+                        security=code,
+                        start_date=day,
+                        end_date=day,
+                        frequency="daily",
+                        fields=["open"],
+                        fq="none",
+                    )
             if not isinstance(frame, pd.DataFrame) or frame.empty:
                 return
             stamps = pd.to_datetime(
@@ -1552,7 +2527,23 @@ class BacktestEngine:
                 price = self._positive_price_or_none(row[column])
                 if price is not None:
                     self._tick_day_open_prices[code] = price
-                    return
+                    break
+            hi_val = 0.0
+            lo_val = 0.0
+            for column in (("high_limit", code), (code, "high_limit"), "high_limit"):
+                if column in row.index:
+                    v = self._positive_price_or_none(row[column])
+                    if v is not None:
+                        hi_val = v
+                        break
+            for column in (("low_limit", code), (code, "low_limit"), "low_limit"):
+                if column in row.index:
+                    v = self._positive_price_or_none(row[column])
+                    if v is not None:
+                        lo_val = v
+                        break
+            if hi_val > 0 or lo_val > 0:
+                self._tick_day_limits[code] = (hi_val, lo_val)
         except Exception as exc:
             log.warning(f"{code} 在 {day.isoformat()} 的日开盘价预取失败: {exc}")
 
@@ -1644,13 +2635,78 @@ class BacktestEngine:
         self._tick_streams.clear()
         self._tick_snapshots.clear()
 
+    def _settle_due_dividend_receivables(self, current_date: date, portfolio: "Portfolio") -> None:
+        """将已到账（payment_date <= current_date）的应收红利划入可用现金。
+
+        Args:
+            current_date: 当前交易日自然日。
+            portfolio: 当前账户组合对象。
+        """
+        if not self._pending_dividend_receivables:
+            return
+        still_pending: List[Dict[str, Any]] = []
+        for item in self._pending_dividend_receivables:
+            pay_date = item["payment_date"]
+            if pay_date <= current_date:
+                amount = self._round_equity_cash(item["amount"])
+                cash_before = portfolio.available_cash
+                portfolio.dividend_receivable = max(
+                    0.0, self._round_equity_cash(portfolio.dividend_receivable - amount)
+                )
+                portfolio.available_cash = self._round_equity_cash(portfolio.available_cash + amount)
+                log.info(
+                    f"{item['code']} 红利到账: 除息日={item['ex_date']}, 到账日={pay_date}, 入账 {amount:.2f}"
+                )
+                self.events.append(
+                    {
+                        "event_type": "红利到账",
+                        "strategy_time": self.context.current_dt,
+                        "code": item["code"],
+                        "event_date": pay_date,
+                        "ex_date": item["ex_date"],
+                        "cash_in": float(amount),
+                        "cash_before": float(cash_before),
+                        "cash_after": float(portfolio.available_cash),
+                    }
+                )
+            else:
+                still_pending.append(item)
+        self._pending_dividend_receivables = still_pending
+
+    @staticmethod
+    def _coerce_optional_date(raw: Any) -> Optional[date]:
+        """将可选的日期值转为 date 对象，空值或不可解析值返回 None。
+
+        Args:
+            raw: 原始日期对象或字符串。
+
+        Returns:
+            Optional[date]: 解析后的 date 对象或 None。
+        """
+        if raw in (None, "", "NaT"):
+            return None
+        if isinstance(raw, datetime):
+            return raw.date()
+        if isinstance(raw, date):
+            return raw
+        try:
+            ts = pd.to_datetime(raw)
+            return None if pd.isna(ts) else ts.date()
+        except Exception:
+            return None
+
     def _apply_dividends_for_day(self, trade_day: datetime):
         """输入回放交易日，开盘前将已生效的分红和份额变动应用到持仓和现金，无返回值。
 
         除权日停牌时延迟至后续处理，严格数据源的查询或入账异常原样传播。
+        启用 dividend_receivable_delay 时，先结算已到账的应收红利。
         """
         portfolio = self.context.portfolio
+        current_date = trade_day.date()
+        # 无论当日是否仍持有该标的，已到账的应收红利均需划入可用现金
+        self._settle_due_dividend_receivables(current_date, portfolio)
         if not portfolio.positions:
+            portfolio.update_value()
             return
 
         # 税务口径：股票默认按 20% 预提，公募基金类免税（可由配置覆盖）
@@ -1659,7 +2715,6 @@ class BacktestEngine:
 
         # 取当日权益变动事件；若除权除息日期落在非交易日或停牌日，则顺延到后续首个交易日盘前处理
         # 注意：需要往前多查几天，以包含因停牌而延迟的分红事件
-        current_date = trade_day.date()
         # 往前查 10 天，以覆盖可能因停牌延迟的分红事件
         query_start = current_date - timedelta(days=10)
 
@@ -1678,13 +2733,17 @@ class BacktestEngine:
                     eff_date = action["date"]
                     split_ratio = float(action.get("scale_factor") or 1.0)
                     gross_div = float(action.get("bonus_pre_tax") or 0.0)
+                    payment_date = self._coerce_optional_date(action.get("payment_date"))
                     event_key = f"{code}_{eff_date}_{split_ratio}_{gross_div}"
                     if event_key in self._processed_dividend_keys:
                         continue
                     # 同一查询内也可能出现重复记录，沿用原事件键去重。
                     actions_by_date.setdefault(eff_date, {})[event_key] = (
-                        split_ratio, gross_div, int(action.get("per_base") or 10),
+                        split_ratio,
+                        gross_div,
+                        int(action.get("per_base") or 10),
                         action.get("security_type", "stock"),
+                        payment_date,
                     )
 
                 for eff_date, day_events in sorted(actions_by_date.items()):
@@ -1705,7 +2764,7 @@ class BacktestEngine:
                     # 同一除权日的现金和成本均以权益前份额为基数，最后一次性调整份额。
                     pre_event_amount = pos.total_amount
                     day_split_ratio = 1.0
-                    for split_ratio, gross_div, base_lot, sec_type in day_events.values():
+                    for split_ratio, gross_div, base_lot, sec_type, payment_date in day_events.values():
                         day_split_ratio *= split_ratio
                         if gross_div > 0:
                             self._apply_cash_dividend(
@@ -1718,6 +2777,8 @@ class BacktestEngine:
                                 pre_event_amount=pre_event_amount,
                                 eff_date=eff_date,
                                 portfolio=portfolio,
+                                payment_date=payment_date,
+                                current_date=current_date,
                             )
                     self._apply_split(
                         code=code,
@@ -2185,8 +3246,14 @@ class BacktestEngine:
         pre_event_amount: int,
         eff_date: "date",
         portfolio: "Portfolio",
+        payment_date: Optional["date"] = None,
+        current_date: Optional["date"] = None,
     ) -> None:
-        """输入证券、持仓、组合、除权日、税前派息、派息基数、税率、证券类型和除权前份额，无返回。更新现金、持仓成本及事件列表，入账异常向上传播。"""
+        """输入证券、持仓、组合、除权日、税前派息、派息基数、税率、证券类型、除权前份额及可选到账日，无返回。
+
+        启用 dividend_receivable_delay 且 payment_date > 当前日时，先记应收红利并在总资产中守恒计入，
+        到账日再划入可用现金；否则立即入账可用现金。
+        """
         if gross_div <= 0:
             return
         if sec_type in ("fund", "etf", "lof", "fja", "fjb"):
@@ -2198,27 +3265,57 @@ class BacktestEngine:
 
         positions_value_before = portfolio.positions_value
         cash_before = portfolio.available_cash
+        receivable_before = portfolio.dividend_receivable
 
         cash_in = (pre_event_amount / base_lot) * net_bonus if base_lot else 0.0
         cash_in = self._round_equity_cash(cash_in)
         if cash_in <= 0:
             return
 
-        portfolio.available_cash += cash_in
-        cash_after = cash_before + cash_in
-        positions_value_after = positions_value_before
-        total_value_before = cash_before + positions_value_before
-        total_value_after = cash_after + positions_value_after
-
-        log.info(
-            f"{code} 现金分红: 生效 {eff_date}, 每{base_lot}派{gross_div:.4f} (净{net_bonus:.4f}, {tax_msg})，入账 {cash_in:.2f}"
+        active_date = current_date or eff_date
+        delay_enabled = bool(get_settings().options.get("dividend_receivable_delay"))
+        defer_to_receivable = bool(
+            delay_enabled and payment_date is not None and payment_date > active_date
         )
+
+        if defer_to_receivable:
+            portfolio.dividend_receivable = self._round_equity_cash(
+                portfolio.dividend_receivable + cash_in
+            )
+            self._pending_dividend_receivables.append(
+                {
+                    "code": code,
+                    "ex_date": eff_date,
+                    "payment_date": payment_date,
+                    "amount": cash_in,
+                }
+            )
+            cash_after = cash_before
+            receivable_after = portfolio.dividend_receivable
+            log.info(
+                f"{code} 现金分红（应收延迟）: 除息 {eff_date}, 到账 {payment_date}, "
+                f"每{base_lot}派{gross_div:.4f} (净{net_bonus:.4f}, {tax_msg})，记应收红利 {cash_in:.2f}"
+            )
+        else:
+            portfolio.available_cash += cash_in
+            cash_after = cash_before + cash_in
+            receivable_after = receivable_before
+            log.info(
+                f"{code} 现金分红: 生效 {eff_date}, 每{base_lot}派{gross_div:.4f} (净{net_bonus:.4f}, {tax_msg})，入账 {cash_in:.2f}"
+            )
+
+        positions_value_after = positions_value_before
+        total_value_before = cash_before + positions_value_before + receivable_before
+        total_value_after = cash_after + positions_value_after + receivable_after
+
         self.events.append(
             {
                 "event_type": "现金分红",
                 "strategy_time": self.context.current_dt,
                 "code": code,
                 "event_date": eff_date,
+                "payment_date": payment_date,
+                "receivable_delayed": defer_to_receivable,
                 "per_base": int(base_lot),
                 "bonus_pre_tax": float(gross_div),
                 "net_bonus": float(net_bonus),
@@ -2309,10 +3406,11 @@ class BacktestEngine:
                     rowp = dfp.iloc[-1]
                     return self._positive_price_or_none(rowp.get("open"))
             elif t and (Time(9, 31) <= t < Time(15, 0)):
+                bar_freq = "5m" if self.is_5m_backtest() else "minute"
                 dfp = api_get_price(
                     security=security,
                     end_date=current_dt,
-                    frequency="minute",
+                    frequency=bar_freq,
                     fields=["close"],
                     count=1,
                     fq=fq_mode,
@@ -3216,6 +4314,59 @@ class BacktestEngine:
                     book.cancel(order.order_id, "terminal_order")
                     continue
                 self._register_order(order)
+                if (
+                    self.is_tick_backtest()
+                    and settings.options.get("tick_call_auction_queue")
+                    and Time(9, 15, 0) <= current_dt.time() < Time(9, 30, 0)
+                ):
+                    try:
+                        _sec_info_early = get_security_info(order.security) or {}
+                    except Exception:
+                        _sec_info_early = {}
+                    _sec_cat_early = self._infer_security_category(
+                        order.security, _sec_info_early
+                    )
+                    _is_fut_early = _sec_cat_early == "futures" or is_futures_security(
+                        order.security
+                    )
+                    if not _is_fut_early:
+                        if not isinstance(order.extra, dict):
+                            order.extra = {}
+                        delay_sec = max(
+                            0.0,
+                            float(settings.options.get("tick_order_delay_seconds", 0.0) or 0.0),
+                        )
+                        order_time = order.add_time or current_dt
+                        arrival_dt = order_time + timedelta(seconds=delay_sec)
+                        auction_cutoff_dt = datetime.combine(current_dt.date(), Time(9, 25, 0))
+                        continuous_open_dt = datetime.combine(current_dt.date(), Time(9, 30, 0))
+                        if current_dt.time() < Time(9, 25, 0):
+                            if arrival_dt < auction_cutoff_dt:
+                                self._call_auction_orders.append(order)
+                                order.extra["call_auction_queued"] = True
+                                order.extra["call_auction_arrival"] = arrival_dt.isoformat()
+                                continue
+                            late_action = str(
+                                settings.options.get("tick_call_auction_late_action", "reject")
+                                or "reject"
+                            ).strip().lower()
+                            if late_action == "continuous":
+                                due_dt = max(continuous_open_dt, arrival_dt)
+                                self._pre_continuous_orders.append((due_dt, order))
+                                order.extra["call_auction_late_routed"] = "continuous"
+                                order.extra["call_auction_arrival"] = arrival_dt.isoformat()
+                                order.extra["deferred_until"] = due_dt.isoformat()
+                            else:
+                                order.status = OrderStatus.rejected
+                                order.extra["rejection_reason"] = "missed_call_auction"
+                                order.extra["call_auction_arrival"] = arrival_dt.isoformat()
+                            continue
+                        if not order.extra.get("_pre_continuous_released"):
+                            due_dt = max(continuous_open_dt, arrival_dt)
+                            self._pre_continuous_orders.append((due_dt, order))
+                            order.extra["pre_continuous_buffered"] = True
+                            order.extra["deferred_until"] = due_dt.isoformat()
+                            continue
                 tick_snapshot = (
                     self.get_current_tick_snapshot(order.security)
                     if self.is_tick_backtest()
@@ -3266,6 +4417,26 @@ class BacktestEngine:
                 is_futures_order = security_category == "futures" or is_futures_security(
                     order.security
                 )
+                if not is_futures_order and tick_snapshot is not None and settings.options.get(
+                    "tick_orderbook_matching"
+                ):
+                    delay_sec = float(settings.options.get("tick_order_delay_seconds", 0.0) or 0.0)
+                    if not isinstance(order.extra, dict):
+                        order.extra = {}
+                    if delay_sec > 0 and not order.extra.get("_tick_delay_released"):
+                        due_dt = (order.add_time or current_dt) + timedelta(seconds=delay_sec)
+                        if current_dt < due_dt:
+                            self._delayed_tick_orders.append((due_dt, order))
+                            order.extra["delayed_until"] = due_dt.isoformat()
+                            continue
+                    self._process_tick_orderbook_order(
+                        order=order,
+                        tick_snapshot=tick_snapshot,
+                        security_data=security_data,
+                        sec_info=sec_info,
+                        current_dt=current_dt,
+                    )
+                    continue
                 if not is_futures_order and tick_snapshot is None and isinstance(
                     order.style, LimitOrderStyle
                 ):
@@ -3282,6 +4453,15 @@ class BacktestEngine:
                 exec_fq_mode = "none" if is_futures_order else fq_mode
                 equity_bar = None
                 if not is_futures_order and tick_snapshot is None:
+                    if (
+                        settings.options.get("continuous_trading_window_only")
+                        and self._is_outside_continuous_window(current_dt)
+                    ):
+                        if not isinstance(order.extra, dict):
+                            order.extra = {}
+                        order.status = OrderStatus.canceled
+                        order.extra["cancel_reason"] = "outside_continuous_window"
+                        continue
                     equity_bar = book.bar(order.security, current_dt, exec_fq_mode)
                     if not book.can_trade(order.security, current_dt, equity_bar):
                         order.status = OrderStatus.canceled
@@ -3327,8 +4507,24 @@ class BacktestEngine:
                     # 目标单要按保证金预算反解手数，而保证金率是在建账本时才从
                     # set_option 同步进规格表的，必须早于尺寸计算完成
                     self._ensure_futures_account()
+                carryover_rem = None
+                carryover_is_buy = None
+                if isinstance(getattr(order, "extra", None), dict):
+                    carryover_rem = order.extra.pop("_carryover_remaining", None)
+                    carryover_is_buy = order.extra.pop("_carryover_is_buy", None)
+                prev_filled_before = int(getattr(order, "filled", 0) or 0)
+                prev_price_before = float(getattr(order, "price", 0.0) or 0.0)
+                prev_comm_before = float(getattr(order, "commission", 0.0) or 0.0)
+
                 try:
-                    amount = self._calculate_order_amount(order, current_price)
+                    if carryover_rem is not None:
+                        amount = (
+                            int(carryover_rem)
+                            if bool(carryover_is_buy)
+                            else -int(carryover_rem)
+                        )
+                    else:
+                        amount = self._calculate_order_amount(order, current_price)
                 except ContractSpecError as exc:
                     log.error(f"{order.security} 期货合约规格缺失，订单拒绝: {exc}")
                     order.status = OrderStatus.rejected
@@ -3469,14 +4665,22 @@ class BacktestEngine:
                             f"{order.security} 当前价 {current_price:.{price_decimals}f} "
                             f"高于买入{price_label} {limit_price:.{price_decimals}f}，订单未成交"
                         )
-                        order.status = OrderStatus.canceled
+                        order.status = (
+                            OrderStatus.partly_canceled
+                            if prev_filled_before > 0
+                            else OrderStatus.canceled
+                        )
                         continue
                     if (not is_buy) and limit_price - current_price > 1e-9:
                         log.info(
                             f"{order.security} 当前价 {current_price:.{price_decimals}f} "
                             f"低于卖出{price_label} {limit_price:.{price_decimals}f}，订单未成交"
                         )
-                        order.status = OrderStatus.canceled
+                        order.status = (
+                            OrderStatus.partly_canceled
+                            if prev_filled_before > 0
+                            else OrderStatus.canceled
+                        )
                         continue
                     if is_buy:
                         trade_price = min(trade_price, limit_price)
@@ -3607,8 +4811,17 @@ class BacktestEngine:
                     notional = quantity * price
                     if cash_budget == "notional":
                         return self._round_equity_cash(notional)
-                    fee = self._round_equity_cash(max(notional * open_comm_rate, min_commission))
-                    tax_amount = self._round_equity_cash(notional * open_tax_rate)
+                    fee, tax_amount, _ = self._calculate_equity_fees(
+                        security=order.security,
+                        is_buy=True,
+                        notional=notional,
+                        shares=int(quantity),
+                        trade_date=current_dt.date(),
+                        sec_info=sec_info,
+                        commission_rate=open_comm_rate,
+                        min_commission=min_commission,
+                        open_tax_rate=open_tax_rate,
+                    )
                     return self._round_equity_cash(notional + fee + tax_amount)
 
                 if is_buy:
@@ -3641,13 +4854,18 @@ class BacktestEngine:
                         final_amount = pos.closeable_amount
 
                 if is_buy:
-                    # 买入：一手取整 + 最小申报量
+                    # 买入：一手取整 + 最小申报量（科创板可选强制 200 股起买）
+                    enforce_star = bool(settings.options.get("enforce_star_min_lot"))
+                    if enforce_star and is_star_market(order.security):
+                        min_order_amount = 200
                     final_amount = (final_amount // min_trade_size) * min_trade_size
-                    if final_amount < min_trade_size:
+                    if final_amount < min_order_amount:
                         log.debug(
                             f"{order.security} 买入数量 {final_amount} 不足最小申报量({min_order_amount})"
                         )
                         order.status = OrderStatus.canceled
+                        if enforce_star and is_star_market(order.security):
+                            order.extra["cancel_reason"] = "below_star_min_lot"
                         continue
                 else:
                     # 全部可卖持仓可一次处理尾数；部分减仓仍按整手申报。
@@ -3677,15 +4895,21 @@ class BacktestEngine:
                 trade_amount = final_amount
                 trade_value = trade_price * trade_amount
 
-                # 计算交易费用（含最小佣金）
-                if is_buy:
-                    commission = max(trade_value * open_comm_rate, min_commission)
-                    tax = trade_value * open_tax_rate
-                else:
-                    commission = max(trade_value * close_comm_rate, min_commission)
-                    tax = trade_value * close_tax_rate
-                commission = self._round_equity_cash(commission)
-                tax = self._round_equity_cash(tax)
+                # 计算交易费用（含最小佣金及可选历史税费模型）
+                commission, tax, fee_breakdown = self._calculate_equity_fees(
+                    security=order.security,
+                    is_buy=is_buy,
+                    notional=trade_value,
+                    shares=trade_amount,
+                    trade_date=current_dt.date(),
+                    sec_info=sec_info,
+                    commission_rate=open_comm_rate if is_buy else close_comm_rate,
+                    min_commission=min_commission,
+                    open_tax_rate=open_tax_rate,
+                    close_tax_rate=close_tax_rate,
+                )
+                if fee_breakdown is not None:
+                    order.extra["fee_breakdown"] = fee_breakdown
                 total_cost = self._round_equity_cash(trade_value + commission + tax)
                 # 买入口径下订单均价即成交价，卖出分支会改写成卖出前的持仓成本
                 avg_cost = float(trade_price)
@@ -3731,10 +4955,12 @@ class BacktestEngine:
                     # 卖出：检查并执行
                     position = self.context.portfolio.positions[order.security]
                     avg_cost = float(getattr(position, "avg_cost", 0.0) or 0.0)
-                    # 增加资金（卖出释放资金，不需锁定）
-                    self.context.portfolio.available_cash += self._round_equity_cash(
-                        trade_value - commission - tax
-                    )
+                    # 增加资金（可选下一根 bar 释放）
+                    sell_proceeds = self._round_equity_cash(trade_value - commission - tax)
+                    if settings.options.get("sell_proceeds_next_bar"):
+                        self._credit_sell_proceeds(sell_proceeds, current_dt)
+                    else:
+                        self.context.portfolio.available_cash += sell_proceeds
 
                     # 更新持仓
                     position.update_position(-trade_amount, trade_price)
@@ -3761,16 +4987,28 @@ class BacktestEngine:
                 )
                 self.trades.append(trade)
 
-                # 标记订单完成
-                order.price = trade_price
-                order.amount = trade_amount if is_buy else -trade_amount
+                # 标记订单完成（若为集合竞价部分成交续单，则累加成交股数与加权均价）
+                total_filled = prev_filled_before + trade_amount
+                weighted_price = (
+                    (prev_price_before * prev_filled_before + trade_price * trade_amount)
+                    / total_filled
+                    if prev_filled_before > 0 and total_filled > 0
+                    else trade_price
+                )
+                order.price = weighted_price
+                order.amount = total_filled if is_buy else -total_filled
                 order.status = OrderStatus.filled
-                order.filled = trade_amount
+                order.filled = total_filled
                 order.avg_cost = avg_cost
-                order.commission = float(commission + tax)
+                order.commission = float(prev_comm_before + commission + tax)
                 if trade_amount < requested_amount:
-                    order.amount = requested_amount if is_buy else -requested_amount
-                    order.status = OrderStatus.canceled
+                    total_req = prev_filled_before + requested_amount
+                    order.amount = total_req if is_buy else -total_req
+                    order.status = (
+                        OrderStatus.partly_canceled
+                        if prev_filled_before > 0
+                        else OrderStatus.canceled
+                    )
                     order.extra["cancel_reason"] = "insufficient_daily_volume"
                 try:
                     extra = getattr(order, "extra", None)
@@ -3792,6 +5030,330 @@ class BacktestEngine:
 
         # 更新账户价值
         self.context.portfolio.update_value()
+
+    def _process_tick_orderbook_order(
+        self,
+        *,
+        order: Order,
+        tick_snapshot: TickSnapshot,
+        security_data: SecurityUnitData,
+        sec_info: Dict[str, Any],
+        current_dt: datetime,
+    ) -> None:
+        """在启用 tick_orderbook_matching 时按五档盘口执行股票/ETF 订单撮合。
+
+        支持：
+        - 临停冷却期内拦截新开仓（买入），不阻挡平仓（卖出）；
+        - 单边涨跌停封板 / 无对手盘拦截（绝不以 0 价成交）；
+        - 盘口深度折扣、额外滑点、跨帧/同帧已消耗盘口量扣除；
+        - 整手与科创板 200 股起买、卖出全仓零股放行；
+        - 历史税费与卖出资金下一时刻释放。
+
+        Args:
+            order: 待撮合订单。
+            tick_snapshot: 当前可见 tick 五档快照。
+            security_data: 组合行情视图对象。
+            sec_info: 标的元数据字典。
+            current_dt: 当前回放时刻。
+        """
+        settings = get_settings()
+        portfolio = self.context.portfolio
+        if not isinstance(order.extra, dict):
+            order.extra = {}
+
+        if tick_snapshot.paused or getattr(security_data, "paused", False):
+            order.status = OrderStatus.canceled
+            order.extra["cancel_reason"] = "paused"
+            return
+
+        ref_price = float(tick_snapshot.current or 0.0)
+        if ref_price <= 0:
+            if tick_snapshot.asks:
+                ref_price = float(tick_snapshot.asks[0][0])
+            elif tick_snapshot.bids:
+                ref_price = float(tick_snapshot.bids[0][0])
+            elif getattr(security_data, "last_price", 0.0) > 0:
+                ref_price = float(security_data.last_price)
+        if not math.isfinite(ref_price) or ref_price <= 0:
+            order.status = OrderStatus.rejected
+            order.extra["rejection_reason"] = "invalid_tick_price"
+            return
+
+        carryover_rem = order.extra.pop("_carryover_remaining", None)
+        carryover_is_buy = order.extra.pop("_carryover_is_buy", None)
+        prev_filled = int(getattr(order, "filled", 0) or 0)
+        prev_price = float(getattr(order, "price", 0.0) or 0.0)
+        prev_comm = float(getattr(order, "commission", 0.0) or 0.0)
+
+        if carryover_rem is not None:
+            amount = int(carryover_rem) if bool(carryover_is_buy) else -int(carryover_rem)
+        else:
+            amount = self._calculate_order_amount(order, ref_price)
+        if amount == 0:
+            order.status = OrderStatus.partly_canceled if prev_filled > 0 else OrderStatus.canceled
+            return
+        is_buy = amount > 0
+        intended_amount = abs(int(amount))
+
+        # 临停复牌冷却期：仅拦截新开仓（买入），不阻挡平仓（卖出）
+        cooldown_until = self._tick_halt_cooldown_until.get(order.security)
+        if is_buy and cooldown_until is not None and current_dt < cooldown_until:
+            order.status = OrderStatus.rejected
+            order.extra["rejection_reason"] = "halt_cooldown"
+            order.extra["cooldown_until"] = cooldown_until.isoformat()
+            return
+
+        day_hi, day_lo = self._tick_day_limits.get(order.security, (0.0, 0.0))
+        high_limit = float(
+            tick_snapshot.high_limit or getattr(security_data, "high_limit", 0.0) or day_hi or 0.0
+        )
+        low_limit = float(
+            tick_snapshot.low_limit or getattr(security_data, "low_limit", 0.0) or day_lo or 0.0
+        )
+        # 单边涨跌停封板明确标识拒单原因，不退化为通用 missing_bbo
+        if is_buy and high_limit > 0 and not tick_snapshot.asks and ref_price >= high_limit - 1e-6:
+            order.status = OrderStatus.rejected
+            order.extra["rejection_reason"] = "price_at_upper_limit"
+            return
+        if not is_buy and low_limit > 0 and not tick_snapshot.bids and ref_price <= low_limit + 1e-6:
+            order.status = OrderStatus.rejected
+            order.extra["rejection_reason"] = "price_at_lower_limit"
+            return
+        style_obj = getattr(order, "style", None)
+        limit_price: Optional[float] = None
+        if isinstance(style_obj, LimitOrderStyle):
+            limit_price = float(style_obj.price)
+        elif isinstance(style_obj, MarketOrderStyle) and style_obj.limit_price is not None:
+            limit_price = float(style_obj.limit_price)
+
+        order_cost_config = self._get_order_cost_config(order.security)
+        open_comm_rate = order_cost_config.open_commission if order_cost_config else 0.0003
+        close_comm_rate = order_cost_config.close_commission if order_cost_config else 0.0003
+        open_tax_rate = order_cost_config.open_tax if order_cost_config else 0.0
+        close_tax_rate = order_cost_config.close_tax if order_cost_config else 0.001
+        min_commission = order_cost_config.min_commission if order_cost_config else 5.0
+        cash_budget = settings.options.get("equity_cash_budget", "fees_included")
+
+        pos = portfolio.positions.get(order.security)
+        closeable_amount: Optional[int] = None
+        if not is_buy:
+            if not pos or pos.closeable_amount <= 0:
+                order.status = OrderStatus.rejected
+                order.extra["rejection_reason"] = "no_closeable_position"
+                return
+            closeable_amount = int(pos.closeable_amount)
+            intended_amount = min(intended_amount, closeable_amount)
+
+        depth_ratio = float(settings.options.get("tick_orderbook_depth_ratio", 1.0))
+        extra_slippage = float(settings.options.get("tick_extra_slippage", 0.0) or 0.0)
+        enforce_star = bool(settings.options.get("enforce_star_min_lot", False))
+        consumed_key = (order.security, float(tick_snapshot.time))
+        consumed_map = self._tick_frame_consumed.setdefault(consumed_key, {})
+
+        # 买入前资金试算缩量（有对手卖盘时按卖一价+额外滑点估算；无对手卖盘时交给撮合返回 missing_bbo/涨停）
+        if is_buy and tick_snapshot.asks:
+            est_price = float(limit_price) if limit_price is not None else float(tick_snapshot.asks[0][0]) + extra_slippage
+            if high_limit > 0:
+                est_price = min(est_price, high_limit)
+            available_cash = max(0.0, portfolio.available_cash)
+
+            def _est_buy_required(qty_val: int) -> float:
+                notional_val = qty_val * est_price
+                if cash_budget == "notional":
+                    return self._round_equity_cash(notional_val)
+                fee_val, tax_val, _ = self._calculate_equity_fees(
+                    security=order.security,
+                    is_buy=True,
+                    notional=notional_val,
+                    shares=qty_val,
+                    trade_date=current_dt.date(),
+                    sec_info=sec_info,
+                    commission_rate=open_comm_rate,
+                    min_commission=min_commission,
+                    open_tax_rate=open_tax_rate,
+                )
+                return self._round_equity_cash(notional_val + fee_val + tax_val)
+
+            lo, hi = 0, intended_amount // 100
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if _est_buy_required(mid * 100) <= available_cash + 1e-9:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            intended_amount = lo * 100
+            if intended_amount <= 0:
+                order.status = OrderStatus.canceled
+                order.extra["cancel_reason"] = "insufficient_cash"
+                return
+
+        # 试撮并核验真实多档加权成交额不超可用现金
+        working_consumed = dict(consumed_map)
+        result = match_orderbook_levels(
+            security=order.security,
+            is_buy=is_buy,
+            quantity=intended_amount,
+            asks=tick_snapshot.asks,
+            bids=tick_snapshot.bids,
+            limit_price=limit_price,
+            high_limit=high_limit if high_limit > 0 else None,
+            low_limit=low_limit if low_limit > 0 else None,
+            depth_ratio=depth_ratio,
+            extra_slippage=extra_slippage,
+            consumed_volumes=working_consumed,
+            enforce_star_min_lot=enforce_star,
+            closeable_amount=closeable_amount,
+        )
+
+        if is_buy and result.filled_quantity > 0:
+            # 若跨档扫盘导致真实成交额+费用略超可用现金，缩减一手重撮
+            available_cash = max(0.0, portfolio.available_cash)
+            while result.filled_quantity > 0:
+                comm_try, tax_try, _ = self._calculate_equity_fees(
+                    security=order.security,
+                    is_buy=True,
+                    notional=result.total_notional,
+                    shares=result.filled_quantity,
+                    trade_date=current_dt.date(),
+                    sec_info=sec_info,
+                    commission_rate=open_comm_rate,
+                    min_commission=min_commission,
+                    open_tax_rate=open_tax_rate,
+                )
+                need_try = (
+                    self._round_equity_cash(result.total_notional)
+                    if cash_budget == "notional"
+                    else self._round_equity_cash(result.total_notional + comm_try + tax_try)
+                )
+                if need_try <= available_cash + 1e-9:
+                    break
+                next_qty = result.filled_quantity - 100
+                working_consumed = dict(consumed_map)
+                if next_qty <= 0:
+                    result = match_orderbook_levels(
+                        security=order.security,
+                        is_buy=True,
+                        quantity=0,
+                        asks=tick_snapshot.asks,
+                        bids=tick_snapshot.bids,
+                    )
+                    break
+                result = match_orderbook_levels(
+                    security=order.security,
+                    is_buy=True,
+                    quantity=next_qty,
+                    asks=tick_snapshot.asks,
+                    bids=tick_snapshot.bids,
+                    limit_price=limit_price,
+                    high_limit=high_limit if high_limit > 0 else None,
+                    low_limit=low_limit if low_limit > 0 else None,
+                    depth_ratio=depth_ratio,
+                    extra_slippage=extra_slippage,
+                    consumed_volumes=working_consumed,
+                    enforce_star_min_lot=enforce_star,
+                )
+
+        if result.filled_quantity <= 0:
+            if prev_filled > 0:
+                order.status = OrderStatus.partly_canceled
+                order.extra["cancel_reason"] = result.reject_reason or "carryover_unfilled"
+            elif result.status == "rejected":
+                order.status = OrderStatus.rejected
+                order.extra["rejection_reason"] = result.reject_reason or "orderbook_rejected"
+            else:
+                order.status = OrderStatus.canceled
+                order.extra["cancel_reason"] = result.reject_reason or "orderbook_canceled"
+            return
+
+        # 正式提交消耗量
+        consumed_map.clear()
+        consumed_map.update(working_consumed)
+
+        trade_amount = int(result.filled_quantity)
+        trade_price = float(result.avg_price)
+        trade_value = float(result.total_notional)
+        commission, tax, fee_breakdown = self._calculate_equity_fees(
+            security=order.security,
+            is_buy=is_buy,
+            notional=trade_value,
+            shares=trade_amount,
+            trade_date=current_dt.date(),
+            sec_info=sec_info,
+            commission_rate=open_comm_rate if is_buy else close_comm_rate,
+            min_commission=min_commission,
+            open_tax_rate=open_tax_rate,
+            close_tax_rate=close_tax_rate,
+        )
+        if fee_breakdown is not None:
+            order.extra["fee_breakdown"] = fee_breakdown
+        total_cost = self._round_equity_cash(trade_value + commission + tax)
+        avg_cost = trade_price
+
+        if is_buy:
+            portfolio.available_cash -= total_cost
+            if order.security not in portfolio.positions:
+                portfolio.positions[order.security] = Position(security=order.security)
+            position = portfolio.positions[order.security]
+            prev_amount = int(getattr(position, "total_amount", 0) or 0)
+            position.update_position(trade_amount, trade_price)
+            if prev_amount <= 0:
+                position.buy_time = current_dt
+            position.last_buy_time = current_dt
+            tplus = self._infer_tplus_from_info(sec_info)
+            if tplus == 1:
+                position.today_buy_t1 = getattr(position, "today_buy_t1", 0) + trade_amount
+                position.closeable_amount = max(0, position.closeable_amount - trade_amount)
+            position.update_price(ref_price)
+        else:
+            position = portfolio.positions[order.security]
+            avg_cost = float(getattr(position, "avg_cost", 0.0) or 0.0)
+            sell_proceeds = self._round_equity_cash(trade_value - commission - tax)
+            if settings.options.get("sell_proceeds_next_bar"):
+                self._credit_sell_proceeds(sell_proceeds, current_dt)
+            else:
+                portfolio.available_cash += sell_proceeds
+            position.update_position(-trade_amount, trade_price)
+            if position.total_amount == 0:
+                del portfolio.positions[order.security]
+            else:
+                position.update_price(ref_price)
+
+        self._trade_seq += 1
+        self.trades.append(
+            Trade(
+                order_id=order.order_id,
+                security=order.security,
+                amount=trade_amount if is_buy else -trade_amount,
+                price=trade_price,
+                time=current_dt,
+                commission=commission,
+                tax=tax,
+                trade_id=f"T{self._trade_seq:08d}",
+            )
+        )
+        total_filled = prev_filled + trade_amount
+        weighted_price = (
+            (prev_price * prev_filled + trade_price * trade_amount) / total_filled
+            if prev_filled > 0 and total_filled > 0
+            else trade_price
+        )
+        order.price = weighted_price
+        order.filled = total_filled
+        order.avg_cost = avg_cost
+        order.commission = float(prev_comm + commission + tax)
+        order.extra["fill_price"] = weighted_price
+        order.extra["matching_model"] = (
+            "tick_call_auction+tick_orderbook" if prev_filled > 0 else "tick_orderbook"
+        )
+        order.extra["level_fills"] = list(result.level_fills)
+        if result.remaining_quantity == 0:
+            order.amount = total_filled if is_buy else -total_filled
+            order.status = OrderStatus.filled
+        else:
+            total_req = prev_filled + intended_amount
+            order.amount = total_req if is_buy else -total_req
+            order.status = OrderStatus.partly_canceled
+            order.extra["cancel_reason"] = result.reject_reason or "partial_depth"
 
     def cancel_pending_order(self, order_id: str) -> bool:
         """输入回测订单ID，返回是否撤销挂单；立即释放剩余冻结资源，无券商调用。"""

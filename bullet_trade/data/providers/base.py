@@ -289,6 +289,121 @@ class DataProvider(ABC):
         """返回指定时间的交易日（可选实现）。"""
         raise NotImplementedError("当前数据源未实现 get_trade_day")
 
+    def get_call_auction(
+        self,
+        security: Union[str, List[str]],
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None,
+        fields: Optional[List[str]] = None,
+    ) -> pd.DataFrame:
+        """返回早盘集合竞价数据（可选实现）。
+
+        Args:
+            security: 单只或多只证券代码。
+            start_date: 可选开始日期。
+            end_date: 可选结束日期。
+            fields: 可选字段白名单。
+
+        Returns:
+            pd.DataFrame: 集合竞价数据表。
+
+        Raises:
+            NotImplementedError: 数据源未实现时抛出。
+        """
+        raise NotImplementedError("当前数据源未实现 get_call_auction")
+
+    def get_valuation(
+        self,
+        security_list: Union[str, List[str]],
+        date: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None,
+        fields: Optional[List[str]] = None,
+    ) -> pd.DataFrame:
+        """返回日频估值数据（可选实现）。
+
+        Args:
+            security_list: 单只或多只证券代码。
+            date: 可选单一查询日期。
+            start_date: 可选区间开始日期。
+            end_date: 可选区间结束日期。
+            fields: 可选字段列表。
+
+        Returns:
+            pd.DataFrame: 估值数据表。
+
+        Raises:
+            NotImplementedError: 数据源未实现时抛出。
+        """
+        raise NotImplementedError("当前数据源未实现 get_valuation")
+
+    def get_fundamentals_pit(
+        self,
+        security_list: Union[str, List[str]],
+        as_of: Optional[Union[str, datetime]] = None,
+        fields: Optional[List[str]] = None,
+        latest_only: bool = True,
+    ) -> pd.DataFrame:
+        """返回 Point-in-Time 财务数据（可选实现）。
+
+        Args:
+            security_list: 单只或多只证券代码。
+            as_of: 观察截点日期，仅返回 pub_date <= as_of 的记录。
+            fields: 可选财务字段列表。
+            latest_only: 是否每只标的仅保留最新一份已披露财报。
+
+        Returns:
+            pd.DataFrame: PIT 财务数据表。
+
+        Raises:
+            NotImplementedError: 数据源未实现时抛出。
+        """
+        raise NotImplementedError("当前数据源未实现 get_fundamentals_pit")
+
+    def get_industry_history(
+        self,
+        security_list: Union[str, List[str]],
+        date: Optional[Union[str, datetime]] = None,
+        scheme: str = "sw_l1",
+    ) -> pd.DataFrame:
+        """返回历史时点行业分类映射（可选实现）。
+
+        Args:
+            security_list: 单只或多只证券代码。
+            date: 观察日期，仅返回 effective_date <= date 的最新分类。
+            scheme: 行业分类标准（如 'sw_l1'）。
+
+        Returns:
+            pd.DataFrame: 行业分类数据表。
+
+        Raises:
+            NotImplementedError: 数据源未实现时抛出。
+        """
+        raise NotImplementedError("当前数据源未实现 get_industry_history")
+
+    def get_macro_series(
+        self,
+        series_ids: Union[str, List[str]],
+        as_of: Optional[Union[str, datetime]] = None,
+        start_date: Optional[Union[str, datetime]] = None,
+        end_date: Optional[Union[str, datetime]] = None,
+    ) -> pd.DataFrame:
+        """返回 Point-in-Time 宏观序列数据（可选实现）。
+
+        Args:
+            series_ids: 单条或多条宏观序列 ID。
+            as_of: 观察截点日期，仅返回 pub_date <= as_of 的数据。
+            start_date: 可选统计期起点（period_date 下界）。
+            end_date: 可选统计期终点（period_date 上界）。
+
+        Returns:
+            pd.DataFrame: 宏观序列数据表。
+
+        Raises:
+            NotImplementedError: 数据源未实现时抛出。
+        """
+        raise NotImplementedError("当前数据源未实现 get_macro_series")
+
     def subscribe_ticks(self, symbols: List[str]) -> None:
         """
         订阅指定标的 tick（可选实现）。默认不操作。

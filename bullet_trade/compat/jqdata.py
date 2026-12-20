@@ -56,6 +56,8 @@ __all__ = [
     
     # 数据API
     'get_price', 'history', 'attribute_history', 'get_bars', 'get_ticks', 'get_current_tick',
+    'get_call_auction', 'get_valuation', 'get_fundamentals_pit', 'get_industry_history',
+    'get_macro_series',
     'get_current_data', 'get_extras', 'get_fundamentals', 'get_fundamentals_continuously',
     'get_trade_days', 'get_trade_day', 'get_all_securities', 'get_security_info', 'get_fund_info',
     'get_index_stocks', 'get_index_weights',
@@ -67,8 +69,9 @@ __all__ = [
     'set_data_provider', 'get_data_provider',
     # Live 能力声明
     'require_data_capabilities',
-    # 研究文件读写
+    # 研究文件读写与策略资源目录
     'read_file', 'write_file',
+    'get_asset_dir', 'resolve_asset_path',
     # Tick 订阅与快照（占位/最小实现）
     'subscribe', 'unsubscribe', 'unsubscribe_all',
 

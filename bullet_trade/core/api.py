@@ -37,8 +37,9 @@ from .models import (
 
 # 导入数据API
 from ..data.api import (
-    get_price, history, attribute_history, get_bars, get_ticks,
+    get_price, history, attribute_history, get_bars, get_ticks, get_call_auction,
     get_current_data, get_extras, get_fundamentals, get_fundamentals_continuously,
+    get_fundamentals_pit, get_valuation, get_industry_history, get_macro_series,
     get_trade_days, get_trade_day, get_all_securities, get_security_info, get_fund_info,
     get_index_stocks, get_index_weights, get_industry_stocks, get_industry,
     get_concept_stocks, get_concept, get_margincash_stocks, get_marginsec_stocks,
@@ -50,7 +51,9 @@ from ..research.io import read_file, write_file
 
 # ---- Tick 订阅占位（后续与 QMT 对接完善） ----
 from datetime import datetime
+from pathlib import Path, PureWindowsPath
 from typing import Union, Sequence, Any, Optional, Set, Callable, Dict
+import os
 import threading
 # 订阅注册表（占位）：记录策略声明过的订阅标的
 _tick_subscribed: Set[str] = set()
@@ -637,6 +640,99 @@ def get_trades(
             raise
         return {}
 
+def get_asset_dir() -> Optional[Path]:
+    """获取策略模型与资源文件的根目录。
+
+    查找优先级：
+    1. 环境变量 ``BT_ASSET_DIR``；
+    2. 环境变量 ``BT_MODEL_DIR``；
+    3. 当前运行策略文件同目录下的 ``assets/`` 子目录（仅当该目录存在时）；
+    4. 以上均不可用时返回 ``None``。
+
+    Returns:
+        Optional[Path]: 规范化后的绝对目录路径；未配置且无同目录 ``assets/`` 时返回 None。
+    """
+    for env_key in ("BT_ASSET_DIR", "BT_MODEL_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if raw:
+            return Path(raw).expanduser().resolve()
+
+    strategy_file: Optional[Union[str, Path]] = None
+    try:
+        engine = get_current_engine()
+    except Exception:
+        engine = None
+    if engine is not None:
+        strategy_file = getattr(engine, "strategy_file", None) or getattr(
+            engine, "strategy_path", None
+        )
+    if strategy_file:
+        candidate = Path(strategy_file).expanduser().resolve().parent / "assets"
+        if candidate.is_dir():
+            return candidate.resolve()
+    return None
+
+
+def resolve_asset_path(relative_path: Union[str, Path]) -> Path:
+    """基于策略资源目录解析并返回目标资源文件的规范绝对路径。
+
+    严格禁止传入绝对路径、盘符路径或包含 ``..`` 的路径逃逸，并在软链接解析后
+    再次校验目标路径位于资源根目录之内。
+
+    Args:
+        relative_path: 相对资源根目录的文件或子目录路径。
+
+    Returns:
+        Path: 已校验存在且位于资源目录边界内的规范绝对路径。
+
+    Raises:
+        ValueError: 传入空路径、非法字符、绝对路径或路径逃逸（含 ``..`` 或越界软链接）时抛出。
+        FileNotFoundError: 未配置资源目录、资源根目录不存在或目标资源不存在时抛出。
+    """
+    if relative_path is None:
+        raise ValueError("resolve_asset_path 要求传入非空相对路径")
+    raw_text = str(relative_path).strip()
+    if not raw_text:
+        raise ValueError("resolve_asset_path 要求传入非空相对路径")
+    if "\x00" in raw_text:
+        raise ValueError("resolve_asset_path 路径包含非法空字符")
+
+    rel = Path(raw_text)
+    if (
+        rel.is_absolute()
+        or raw_text.startswith(("/", "\\"))
+        or bool(rel.drive)
+        or PureWindowsPath(raw_text).is_absolute()
+    ):
+        raise ValueError(f"resolve_asset_path 禁止传入绝对路径: {relative_path!r}")
+
+    normalized_parts = [p for p in raw_text.replace("\\", "/").split("/") if p]
+    if any(part == ".." for part in normalized_parts) or ".." in rel.parts:
+        raise ValueError(f"resolve_asset_path 禁止包含 '..' 路径逃逸: {relative_path!r}")
+
+    base_dir = get_asset_dir()
+    if base_dir is None:
+        raise FileNotFoundError(
+            "未配置策略资源目录：请设置环境变量 BT_ASSET_DIR / BT_MODEL_DIR，"
+            "或在策略文件同目录下创建 assets/ 子目录"
+        )
+    resolved_base = base_dir.resolve()
+    if not resolved_base.exists() or not resolved_base.is_dir():
+        raise FileNotFoundError(f"策略资源根目录不存在或不是目录: {resolved_base}")
+
+    target = (resolved_base / Path(*normalized_parts)).resolve()
+    try:
+        target.relative_to(resolved_base)
+    except ValueError as exc:
+        raise ValueError(f"目标路径超出策略资源目录边界: {relative_path!r}") from exc
+
+    if not target.exists():
+        raise FileNotFoundError(
+            f"策略资源文件不存在: {target}（资源根目录: {resolved_base}）"
+        )
+    return target
+
+
 # 导出所有API
 __all__ = [
     # 全局对象
@@ -662,6 +758,8 @@ __all__ = [
     
     # 数据API
     'get_price', 'history', 'attribute_history', 'get_bars', 'get_ticks', 'get_current_tick',
+    'get_call_auction', 'get_valuation', 'get_fundamentals_pit', 'get_industry_history',
+    'get_macro_series',
     'get_current_data', 'get_extras', 'get_fundamentals', 'get_fundamentals_continuously',
     'get_trade_days', 'get_trade_day', 'get_all_securities', 'get_security_info', 'get_fund_info',
     'get_index_stocks', 'get_index_weights',
@@ -672,6 +770,8 @@ __all__ = [
     'get_split_dividend',
     'set_data_provider', 'get_data_provider',
     'read_file', 'write_file',
+    # 策略模型/资源目录 API
+    'get_asset_dir', 'resolve_asset_path',
     # Live 能力声明
     'require_data_capabilities',
     # Tick 订阅占位

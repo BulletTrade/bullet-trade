@@ -24,11 +24,11 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import date as Date
-from datetime import datetime, timedelta
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence
+from datetime import datetime, time as Time, timedelta
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -72,6 +72,12 @@ class TickSnapshot:
         a1_v: 卖一量。
         b1_p: 买一价。
         b1_v: 买一量。
+        asks: 卖一至卖五盘口元组 ((price, volume), ...)。
+        bids: 买一至买五盘口元组 ((price, volume), ...)。
+        high_limit: 当日涨停价（缺失时为 0.0）。
+        low_limit: 当日跌停价（缺失时为 0.0）。
+        paused: 是否停牌。
+        gap_seconds: 与上一有效帧在连续交易时段内的时间间隔（秒），用于临停检测。
     """
 
     code: str
@@ -87,6 +93,28 @@ class TickSnapshot:
     a1_v: float
     b1_p: float
     b1_v: float
+    asks: Tuple[Tuple[float, float], ...] = ()
+    bids: Tuple[Tuple[float, float], ...] = ()
+    high_limit: float = 0.0
+    low_limit: float = 0.0
+    paused: bool = False
+    gap_seconds: float = 0.0
+
+    def __post_init__(self) -> None:
+        """兼容仅传入一档盘口的构造方式，自动补齐 asks/bids 元组。"""
+        if not self.asks and self.a1_p > 0 and self.a1_v > 0:
+            object.__setattr__(self, "asks", ((float(self.a1_p), float(self.a1_v)),))
+        if not self.bids and self.b1_p > 0 and self.b1_v > 0:
+            object.__setattr__(self, "bids", ((float(self.b1_p), float(self.b1_v)),))
+
+    @property
+    def dt(self) -> datetime:
+        """返回精确时间戳别名，兼容按 dt 读取的策略或撮合模块。
+
+        Returns:
+            datetime: 与 datetime 相同的回放时刻。
+        """
+        return self.datetime
 
     @property
     def last_price(self) -> float:
@@ -102,13 +130,23 @@ class TickSnapshot:
         """返回快照的字典视图。
 
         Returns:
-            Dict[str, Any]: 含代码、时刻与全部行情字段。
+            Dict[str, Any]: 含代码、时刻、五档盘口与全部行情字段。
         """
 
-        payload: Dict[str, Any] = {"code": self.code, "datetime": self.datetime}
+        payload: Dict[str, Any] = {
+            "code": self.code,
+            "datetime": self.datetime,
+            "dt": self.datetime,
+        }
         for column in TICK_COLUMNS:
             payload[column] = getattr(self, column)
         payload["last_price"] = self.current
+        payload["asks"] = self.asks
+        payload["bids"] = self.bids
+        payload["high_limit"] = self.high_limit
+        payload["low_limit"] = self.low_limit
+        payload["paused"] = self.paused
+        payload["gap_seconds"] = self.gap_seconds
         return payload
 
 
@@ -169,6 +207,48 @@ def tick_times_to_datetimes(raw_times: Sequence[float]) -> List[datetime]:
     return list(stamps.to_pydatetime())
 
 
+def _datetime_to_float_time(dt_val: datetime) -> float:
+    """把 datetime 转为 YYYYMMDDHHMMSS.ffffff float64 排序键。
+
+    Args:
+        dt_val: 回放时刻。
+
+    Returns:
+        float: 浮点时间戳。
+    """
+    ymd = dt_val.year * 10000 + dt_val.month * 100 + dt_val.day
+    hms = dt_val.hour * 10000 + dt_val.minute * 100 + dt_val.second
+    return float(ymd * 1_000_000 + hms) + float(dt_val.microsecond) / 1_000_000.0
+
+
+def _trading_gap_seconds(prev_dt: datetime, curr_dt: datetime) -> float:
+    """计算相邻两帧在连续交易时段内的有效间隔（秒），扣除早盘盘前静默期与标准午休 11:30-13:00。
+
+    Args:
+        prev_dt: 上一帧时刻。
+        curr_dt: 当前帧时刻。
+
+    Returns:
+        float: 非负间隔秒数；盘前（09:30 前）返回 0.0，跨 09:30 从 09:30 起算，跨午休扣除 [11:30, 13:00]。
+    """
+    if curr_dt <= prev_dt:
+        return 0.0
+    if prev_dt.date() == curr_dt.date():
+        continuous_open = datetime.combine(curr_dt.date(), Time(9, 30, 0))
+        if curr_dt < continuous_open:
+            return 0.0
+        eff_prev = max(prev_dt, continuous_open)
+        raw = (curr_dt - eff_prev).total_seconds()
+        lunch_start = datetime.combine(prev_dt.date(), Time(11, 30, 0))
+        lunch_end = datetime.combine(prev_dt.date(), Time(13, 0, 0))
+        overlap_start = max(eff_prev, lunch_start)
+        overlap_end = min(curr_dt, lunch_end)
+        if overlap_end > overlap_start:
+            raw -= (overlap_end - overlap_start).total_seconds()
+        return max(0.0, float(raw))
+    return max(0.0, float((curr_dt - prev_dt).total_seconds()))
+
+
 class TickDayStream:
     """单个标的单交易日的 tick 事件流。
 
@@ -183,30 +263,68 @@ class TickDayStream:
     def __init__(self, code: str, day: Date, frame: pd.DataFrame) -> None:
         """用单日 tick 表构造事件流。
 
+        兼容聚宽原始 float64 `time` 列与 `LocalBulletDataProvider.get_ticks` 返回的
+        `trade_time`/`dt`/`datetime` 列及五档盘口字段。
+
         Args:
             code: 标的代码。
             day: 所属自然日。
-            frame: 含 TICK_COLUMNS 的 tick 表，索引即源内序号。
+            frame: 含行情列的 tick 表，索引即源内序号。
 
         Raises:
-            ValueError: 缺少 time 或 current 列。
+            ValueError: 缺少时间列或 current 列。
         """
 
         if frame is None or not isinstance(frame, pd.DataFrame):
             raise ValueError(f"{code} tick 数据不是 DataFrame")
-        missing = [column for column in _REQUIRED_TICK_COLUMNS if column not in frame.columns]
-        if missing:
-            raise ValueError(f"{code} tick 数据缺少列: {missing}")
+        if "current" not in frame.columns:
+            raise ValueError(f"{code} tick 数据缺少列: ['current']")
 
         self.code = code
         self.day = day
-        times = frame["time"].to_numpy(dtype="float64")
-        # 稳定排序：并列的原始时间戳保持源内序号顺序
-        order = np.argsort(times, kind="stable")
-        self._times: np.ndarray = times[order]
-        records = frame.to_dict(orient="records")
-        self._records: List[Mapping[str, Any]] = [records[index] for index in order.tolist()]
-        self._datetimes: List[datetime] = tick_times_to_datetimes(self._times)
+        has_numeric_time = "time" in frame.columns and pd.api.types.is_numeric_dtype(frame["time"])
+        if has_numeric_time:
+            times = frame["time"].to_numpy(dtype="float64")
+            order = np.argsort(times, kind="stable")
+            self._times: np.ndarray = times[order]
+            records = frame.to_dict(orient="records")
+            self._records: List[Mapping[str, Any]] = [records[index] for index in order.tolist()]
+            self._datetimes: List[datetime] = tick_times_to_datetimes(self._times)
+        else:
+            dt_col = None
+            for candidate in ("trade_time", "dt", "datetime", "time"):
+                if candidate in frame.columns:
+                    dt_col = candidate
+                    break
+            if dt_col is None:
+                raise ValueError(f"{code} tick 数据缺少列: ['time']")
+            parsed = pd.to_datetime(frame[dt_col])
+            if getattr(parsed.dt, "tz", None) is not None:
+                parsed = parsed.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+            raw_dts = list(parsed.to_pydatetime())
+            times = np.asarray([_datetime_to_float_time(dt_val) for dt_val in raw_dts], dtype="float64")
+            order = np.argsort(times, kind="stable")
+            self._times = times[order]
+            records = frame.to_dict(orient="records")
+            self._records = [records[index] for index in order.tolist()]
+            self._datetimes = [raw_dts[index] for index in order.tolist()]
+
+        gaps: List[float] = []
+        for idx, dt_val in enumerate(self._datetimes):
+            if idx == 0:
+                gaps.append(0.0)
+            else:
+                prev_dt = self._datetimes[idx - 1]
+                # 豁免 14:57:00~15:00:00 标准收盘集合竞价 3 分钟静默窗口，不误报盘中临停
+                if (
+                    prev_dt.time() >= datetime(2000, 1, 1, 14, 56, 50).time()
+                    and prev_dt.time() <= datetime(2000, 1, 1, 14, 57, 10).time()
+                    and dt_val.time() >= datetime(2000, 1, 1, 14, 59, 50).time()
+                ):
+                    gaps.append(0.0)
+                else:
+                    gaps.append(_trading_gap_seconds(prev_dt, dt_val))
+        self._gaps: List[float] = gaps
         self._cursor = 0
 
     @classmethod
@@ -290,6 +408,21 @@ class TickDayStream:
             return None
         return self._snapshot_at(self._cursor)
 
+    def first_snapshot_at_or_after(self, dt: datetime) -> Optional[TickSnapshot]:
+        """只读查找当日时间戳不早于 dt 的首帧 tick 快照，不移动游标。
+
+        Args:
+            dt: 目标起始时刻（含等于）。
+
+        Returns:
+            Optional[TickSnapshot]: 找到时返回对应快照；当日无满足时刻的 tick 时返回 None。
+        """
+
+        idx = bisect_left(self._datetimes, dt)
+        if idx >= len(self._times):
+            return None
+        return self._snapshot_at(idx)
+
     def advance(self) -> Optional[TickSnapshot]:
         """消费并返回下一条 tick。
 
@@ -353,10 +486,29 @@ class TickDayStream:
             if column == "time":
                 continue
             values[column] = _to_float(record.get(column))
+        asks: List[Tuple[float, float]] = []
+        bids: List[Tuple[float, float]] = []
+        for level in range(1, 6):
+            ap = _to_float(record.get(f"a{level}_p"))
+            av = _to_float(record.get(f"a{level}_v"))
+            if ap > 0 and av > 0:
+                asks.append((ap, av))
+            bp = _to_float(record.get(f"b{level}_p"))
+            bv = _to_float(record.get(f"b{level}_v"))
+            if bp > 0 and bv > 0:
+                bids.append((bp, bv))
+        paused_raw = record.get("paused", False)
+        paused_flag = False if paused_raw is None or (isinstance(paused_raw, float) and np.isnan(paused_raw)) else bool(paused_raw)
         return TickSnapshot(
             code=self.code,
             datetime=self._datetimes[index],
             time=float(self._times[index]),
+            asks=tuple(asks),
+            bids=tuple(bids),
+            high_limit=_to_float(record.get("high_limit")),
+            low_limit=_to_float(record.get("low_limit")),
+            paused=paused_flag,
+            gap_seconds=self._gaps[index] if index < len(self._gaps) else 0.0,
             **values,
         )
 

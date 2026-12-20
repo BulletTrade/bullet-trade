@@ -213,10 +213,21 @@ class TimeExpression:
         return result
 
     def _resolve_every_bar(self, target_date: date, market_periods: Sequence[Tuple[Time, Time]]) -> List[datetime]:
-        """解析 every_bar，返回交易时段内的所有分钟 bar。
+        """解析 every_bar，返回交易时段内的 bar 触发时刻。
 
-        every_bar 与 every_minute 保持一致，使回测和实盘策略调度语义相同。
+        5m 回测频率下返回每日 48 根 5m bar 结束时刻（09:35..11:30, 13:05..15:00）；
+        其余频率与 every_minute 保持一致，使回测和实盘策略调度语义相同。
         """
+        freq = str(get_settings().options.get("backtest_frequency") or "").strip().lower()
+        if freq in ("5m", "5min", "5minute"):
+            result: List[datetime] = []
+            for start, end in market_periods:
+                current = datetime.combine(target_date, start) + timedelta(minutes=5)
+                end_dt = datetime.combine(target_date, end)
+                while current <= end_dt:
+                    result.append(current)
+                    current += timedelta(minutes=5)
+            return result
         return self._resolve_every_minute(target_date, market_periods)
 
     @classmethod

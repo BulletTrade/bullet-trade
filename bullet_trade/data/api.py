@@ -918,7 +918,14 @@ def _price_block_frequency_key(frequency: str) -> str:
     Returns:
         str: 归一化后的频率键。
     """
-    frequency_map = {"daily": "1d", "day": "1d", "minute": "1m", "min": "1m"}
+    frequency_map = {
+        "daily": "1d",
+        "day": "1d",
+        "minute": "1m",
+        "min": "1m",
+        "5min": "5m",
+        "5minute": "5m",
+    }
     value = str(frequency or "daily").lower()
     return frequency_map.get(value, value)
 
@@ -936,7 +943,9 @@ def _price_block_start_from_count(end_dt: datetime, frequency: str, count: int) 
         datetime: 预取起点。
     """
     freq = _price_block_frequency_key(frequency)
-    if "m" in freq:
+    if freq == "5m":
+        days = max(int(count / 48) + 3, 3)
+    elif "m" in freq:
         days = max(int(count / 240) + 3, 3)
     else:
         days = max(int(count) * 2, 30)
@@ -1802,12 +1811,12 @@ class BacktestCurrentData:
             force_no_engine = _get_setting("force_no_engine")
             fields = ["open", "close", "high_limit", "low_limit", "paused"]
 
-            def _build_fetch_kwargs(freq_text: str) -> Dict[str, Any]:
+            def _build_fetch_kwargs(freq_text: str, req_fields: Optional[List[str]] = None) -> Dict[str, Any]:
                 kw = dict(
                     security=security,
                     end_date=current_dt,
                     frequency=freq_text,
-                    fields=fields,
+                    fields=req_fields if req_fields is not None else fields,
                     count=1,
                     fq="pre",
                 )
@@ -1821,9 +1830,43 @@ class BacktestCurrentData:
                 return kw
 
             if use_minute:
-                df = _call_provider_get_price_with_security_fallback(
-                    **_build_fetch_kwargs("minute")
-                )
+                bt_freq = str(_get_setting("backtest_frequency") or "").strip().lower()
+                intraday_freq = "5m" if bt_freq in ("5m", "5min", "5minute") else "minute"
+                try:
+                    df = _call_provider_get_price_with_security_fallback(
+                        **_build_fetch_kwargs(intraday_freq)
+                    )
+                except Exception as intraday_exc:
+                    # 本地分钟/5m 表不含 high_limit/low_limit/paused，回退只取价量并从日线补涨跌停与停牌状态
+                    if (
+                        "MISSING_FIELD" in str(intraday_exc)
+                        or "UNKNOWN_PAUSED_STATE" in str(intraday_exc)
+                        or getattr(_get_default_provider(), "name", "") == "bullet_data"
+                    ):
+                        df = _call_provider_get_price_with_security_fallback(
+                            **_build_fetch_kwargs(intraday_freq, ["open", "close"])
+                        )
+                        if isinstance(df, pd.DataFrame) and not df.empty:
+                            try:
+                                lim_df = _call_provider_get_price_with_security_fallback(
+                                    **_build_fetch_kwargs(
+                                        "daily", ["high_limit", "low_limit", "paused"]
+                                    )
+                                )
+                                if isinstance(lim_df, pd.DataFrame) and not lim_df.empty:
+                                    df = df.copy()
+                                    if "high_limit" in lim_df.columns:
+                                        df["high_limit"] = float(lim_df.iloc[-1]["high_limit"])
+                                    if "low_limit" in lim_df.columns:
+                                        df["low_limit"] = float(lim_df.iloc[-1]["low_limit"])
+                                    if "paused" in lim_df.columns and pd.notna(
+                                        lim_df.iloc[-1]["paused"]
+                                    ):
+                                        df["paused"] = bool(lim_df.iloc[-1]["paused"])
+                            except Exception:
+                                pass
+                    else:
+                        raise
             else:
                 df = _call_provider_get_price_with_security_fallback(**_build_fetch_kwargs("daily"))
 
@@ -3257,7 +3300,7 @@ def get_extras(
 
     if _should_avoid_future() and resolved_end and _current_context:
         current_date = _current_context.current_dt.date()
-        if resolved_end == current_date and info != "is_st":
+        if resolved_end == current_date and info not in ("is_st", "display_name", "is_suspended"):
             if _current_context.current_dt.time() < Time(15, 0):
                 raise FutureDataError(
                     f"avoid_future_data=True时，回测中get_extras只能在收盘后才能取{info}数据，"
@@ -4011,3 +4054,216 @@ def get_split_dividend(
         _raise_if_not_implemented(e)
         log.debug(f"获取分红数据失败[{security}]: {e}")
         return []
+
+
+def _clamp_backtest_date(value: Optional[Date]) -> Optional[Date]:
+    """在回测上下文中把日期上限钳位到当前回测日，防止未来数据泄露。
+
+    Args:
+        value: 已解析的目标日期。
+
+    Returns:
+        Optional[Date]: 回测模式下不晚于当前回测日的日期；非回测模式原样返回。
+    """
+    if value is None or _current_context is None or _is_live_mode():
+        return value
+    current_date = _current_context.current_dt.date()
+    return min(value, current_date)
+
+
+def get_call_auction(
+    security: Union[str, List[str]],
+    start_date: Optional[Union[str, datetime, Date]] = None,
+    end_date: Optional[Union[str, datetime, Date]] = None,
+    fields: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """获取早盘集合竞价数据，带回测上下文防未来日期保护。
+
+    Args:
+        security: 单只或多只证券代码。
+        start_date: 可选开始日期。
+        end_date: 可选结束日期，回测中缺省取当前回测日并受防未来保护。
+        fields: 可选返回字段列表。
+
+    Returns:
+        pd.DataFrame: 集合竞价数据表。
+    """
+    _ensure_auth()
+    resolved_start = _resolve_context_date(start_date, default_to_context=False)
+    resolved_end = _resolve_context_date(end_date, default_to_context=True)
+    resolved_end = _ensure_not_future_date(resolved_end, "get_call_auction.end_date")
+    resolved_end = _clamp_backtest_date(resolved_end)
+    if resolved_start is not None:
+        resolved_start = _ensure_not_future_date(resolved_start, "get_call_auction.start_date")
+        resolved_start = _clamp_backtest_date(resolved_start)
+    try:
+        return _get_default_provider().get_call_auction(
+            security=security,
+            start_date=resolved_start,
+            end_date=resolved_end,
+            fields=fields,
+        )
+    except Exception as exc:
+        _raise_if_not_implemented(exc)
+        log.error(f"获取集合竞价数据失败: {exc}")
+        return pd.DataFrame()
+
+
+def get_valuation(
+    security_list: Union[str, List[str]],
+    date: Optional[Union[str, datetime, Date]] = None,
+    start_date: Optional[Union[str, datetime, Date]] = None,
+    end_date: Optional[Union[str, datetime, Date]] = None,
+    fields: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """获取日频估值数据，带回测上下文防未来日期保护。
+
+    Args:
+        security_list: 单只或多只证券代码。
+        date: 可选单日查询日期。
+        start_date: 可选区间开始日期。
+        end_date: 可选区间结束日期。
+        fields: 可选估值字段列表。
+
+    Returns:
+        pd.DataFrame: 估值数据表。
+    """
+    _ensure_auth()
+    if date is not None and (start_date is not None or end_date is not None):
+        raise UserError("get_valuation 不能同时指定 date 与 start_date/end_date")
+    if date is None and start_date is None and end_date is None:
+        resolved_date = _resolve_context_date(None, default_to_context=True)
+        resolved_date = _clamp_backtest_date(resolved_date)
+        resolved_start = None
+        resolved_end = None
+    elif date is not None:
+        resolved_date = _resolve_context_date(date, default_to_context=False)
+        resolved_date = _ensure_not_future_date(resolved_date, "get_valuation.date")
+        resolved_date = _clamp_backtest_date(resolved_date)
+        resolved_start = None
+        resolved_end = None
+    else:
+        resolved_date = None
+        resolved_start = _resolve_context_date(start_date, default_to_context=False)
+        resolved_end = _resolve_context_date(end_date, default_to_context=True)
+        resolved_end = _ensure_not_future_date(resolved_end, "get_valuation.end_date")
+        resolved_end = _clamp_backtest_date(resolved_end)
+        if resolved_start is not None:
+            resolved_start = _ensure_not_future_date(resolved_start, "get_valuation.start_date")
+            resolved_start = _clamp_backtest_date(resolved_start)
+    try:
+        return _get_default_provider().get_valuation(
+            security_list=security_list,
+            date=resolved_date,
+            start_date=resolved_start,
+            end_date=resolved_end,
+            fields=fields,
+        )
+    except Exception as exc:
+        _raise_if_not_implemented(exc)
+        log.error(f"获取估值数据失败: {exc}")
+        return pd.DataFrame()
+
+
+def get_fundamentals_pit(
+    security_list: Union[str, List[str]],
+    as_of: Optional[Union[str, datetime, Date]] = None,
+    fields: Optional[List[str]] = None,
+    latest_only: bool = True,
+) -> pd.DataFrame:
+    """获取 Point-in-Time 财务数据，自动绑定回测当前日作为 as_of 上界。
+
+    Args:
+        security_list: 单只或多只证券代码。
+        as_of: 可选观察截点日期；回测中缺省取当前回测日且不得晚于当前回测日。
+        fields: 可选财务字段列表。
+        latest_only: True 时每只标的仅保留最新一条已公告财报。
+
+    Returns:
+        pd.DataFrame: PIT 财务数据表。
+    """
+    _ensure_auth()
+    resolved_as_of = _resolve_context_date(as_of, default_to_context=True)
+    resolved_as_of = _ensure_not_future_date(resolved_as_of, "get_fundamentals_pit.as_of")
+    resolved_as_of = _clamp_backtest_date(resolved_as_of)
+    try:
+        return _get_default_provider().get_fundamentals_pit(
+            security_list=security_list,
+            as_of=resolved_as_of,
+            fields=fields,
+            latest_only=latest_only,
+        )
+    except Exception as exc:
+        _raise_if_not_implemented(exc)
+        log.error(f"获取 PIT 财务数据失败: {exc}")
+        return pd.DataFrame()
+
+
+def get_industry_history(
+    security_list: Union[str, List[str]],
+    date: Optional[Union[str, datetime, Date]] = None,
+    scheme: str = "sw_l1",
+) -> pd.DataFrame:
+    """获取历史时点行业分类映射，自动绑定回测当前日防未来泄露。
+
+    Args:
+        security_list: 单只或多只证券代码。
+        date: 可选观察日期，回测中缺省取当前回测日且不得晚于当前回测日。
+        scheme: 行业分类体系，默认 'sw_l1'。
+
+    Returns:
+        pd.DataFrame: 历史行业分类数据表。
+    """
+    _ensure_auth()
+    resolved_date = _resolve_context_date(date, default_to_context=True)
+    resolved_date = _ensure_not_future_date(resolved_date, "get_industry_history.date")
+    resolved_date = _clamp_backtest_date(resolved_date)
+    try:
+        return _get_default_provider().get_industry_history(
+            security_list=security_list,
+            date=resolved_date,
+            scheme=scheme,
+        )
+    except Exception as exc:
+        _raise_if_not_implemented(exc)
+        log.error(f"获取历史行业分类失败: {exc}")
+        return pd.DataFrame()
+
+
+def get_macro_series(
+    series_ids: Union[str, List[str]],
+    as_of: Optional[Union[str, datetime, Date]] = None,
+    start_date: Optional[Union[str, datetime, Date]] = None,
+    end_date: Optional[Union[str, datetime, Date]] = None,
+) -> pd.DataFrame:
+    """获取 Point-in-Time 宏观序列数据，自动绑定回测当前日作为 pub_date 上界。
+
+    Args:
+        series_ids: 单条或多条宏观序列 ID。
+        as_of: 可选观察截点日期，回测中缺省取当前回测日且不得晚于当前回测日。
+        start_date: 可选统计期起点（period_date 下界）。
+        end_date: 可选统计期终点（period_date 上界）。
+
+    Returns:
+        pd.DataFrame: PIT 宏观序列数据表。
+    """
+    _ensure_auth()
+    resolved_as_of = _resolve_context_date(as_of, default_to_context=True)
+    resolved_as_of = _ensure_not_future_date(resolved_as_of, "get_macro_series.as_of")
+    resolved_as_of = _clamp_backtest_date(resolved_as_of)
+    resolved_start = _resolve_context_date(start_date, default_to_context=False)
+    resolved_end = _resolve_context_date(end_date, default_to_context=False)
+    if resolved_end is not None:
+        resolved_end = _ensure_not_future_date(resolved_end, "get_macro_series.end_date")
+        resolved_end = _clamp_backtest_date(resolved_end)
+    try:
+        return _get_default_provider().get_macro_series(
+            series_ids=series_ids,
+            as_of=resolved_as_of,
+            start_date=resolved_start,
+            end_date=resolved_end,
+        )
+    except Exception as exc:
+        _raise_if_not_implemented(exc)
+        log.error(f"获取宏观序列数据失败: {exc}")
+        return pd.DataFrame()

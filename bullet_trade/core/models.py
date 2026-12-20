@@ -309,6 +309,7 @@ class Portfolio:
     available_cash: float = 100000.0
     transferable_cash: float = 100000.0
     locked_cash: float = 0.0
+    dividend_receivable: float = 0.0
     starting_cash: float = 100000.0
     positions: Dict[str, Position] = field(default_factory=SecurityPositionMap)
     positions_value: float = 0.0
@@ -406,7 +407,11 @@ class Portfolio:
             self.positions_value += self.futures_account.margin
             futures_value = self.futures_account.mark_to_market_pnl
         self.total_value = (
-            self.available_cash + self.positions_value + self.locked_cash + futures_value
+            self.available_cash
+            + self.positions_value
+            + self.locked_cash
+            + self.dividend_receivable
+            + futures_value
         )
 
         # 更新子账户

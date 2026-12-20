@@ -284,6 +284,11 @@ UNSUPPORTED = {
     "subscribe_markets": ([],),
     "unsubscribe_ticks": (),
     "unsubscribe_markets": (),
+    "get_call_auction": ("601318.XSHG",),
+    "get_valuation": (["601318.XSHG"],),
+    "get_fundamentals_pit": (["601318.XSHG"],),
+    "get_industry_history": (["601318.XSHG"],),
+    "get_macro_series": (["CN_CPI_YOY"],),
 }
 
 

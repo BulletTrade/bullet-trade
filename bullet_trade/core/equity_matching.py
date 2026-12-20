@@ -13,6 +13,7 @@ import pandas as pd
 
 from .models import OrderStatus, Position, Trade
 from .exceptions import BacktestDataError
+from .orderbook_matching import is_star_market
 from .settings import get_settings
 
 __all__ = ["EquityLimitBook"]
@@ -41,11 +42,12 @@ class EquityLimitBook:
         if security in self.bars:
             return self.bars[security]
         result = None
+        bar_freq = "5m" if getattr(self.engine, "is_5m_backtest", lambda: False)() else "minute"
         try:
             frame = api_get_price(
                 security=security,
                 end_date=now,
-                frequency="minute",
+                frequency=bar_freq,
                 fields=["close", "high", "low", "volume"],
                 count=1,
                 fq=fq,
@@ -92,9 +94,11 @@ class EquityLimitBook:
             return None
         from .engine import get_data_provider
 
+        provider = get_data_provider()
         first = moment.replace(hour=9, minute=31, second=0, microsecond=0)
+        minute_exc: Optional[Exception] = None
         try:
-            frame = get_data_provider().get_price(
+            frame = provider.get_price(
                 security=security,
                 start_date=first,
                 end_date=first,
@@ -103,35 +107,91 @@ class EquityLimitBook:
                 fq=None,
                 skip_paused=False,
             )
-            if frame.empty:
+            if not frame.empty:
+                row = frame.iloc[-1]
+                stamp = row.get("time")
+                if stamp is None and isinstance(frame.index, pd.DatetimeIndex):
+                    stamp = frame.index[-1]
+                price, volume = float(row["open"]), float(row["volume"])
+                if (
+                    pd.Timestamp(stamp) == first
+                    and math.isfinite(price)
+                    and price > 0
+                    and math.isfinite(volume)
+                    and volume >= 0
+                ):
+                    return {
+                        "price": price,
+                        "volume": int(volume),
+                        "high": row.get("high"),
+                        "low": row.get("low"),
+                        "paused": row.get("paused", False) == 1,
+                        "open_window": True,
+                    }
                 return None
-            row = frame.iloc[-1]
-            stamp = row.get("time")
-            if stamp is None and isinstance(frame.index, pd.DatetimeIndex):
-                stamp = frame.index[-1]
-            price, volume = float(row["open"]), float(row["volume"])
-            if (
-                pd.Timestamp(stamp) != first
-                or not (math.isfinite(price) and price > 0)
-                or not (math.isfinite(volume) and volume >= 0)
-            ):
-                return None
-            return {
-                "price": price,
-                "volume": int(volume),
-                "high": row.get("high"),
-                "low": row.get("low"),
-                "paused": row.get("paused", False) == 1,
-                "open_window": True,
-            }
         except Exception as exc:
             self.engine._raise_if_backtest_data_error()
-            if self.engine.strict_data:
-                failure = BacktestDataError(
-                    f"Required opening minute unavailable: security={security}, time={first}"
+            minute_exc = exc
+
+        # 无分钟线时（如全市场 A 股仅落盘日线与集合竞价），优先回退读取当日官方集合竞价开盘价量
+        day_str = moment.strftime("%Y-%m-%d")
+        get_auction = getattr(provider, "get_call_auction", None)
+        if callable(get_auction):
+            try:
+                auc_frame = get_auction(security, start_date=day_str, end_date=day_str)
+                if isinstance(auc_frame, pd.DataFrame) and not auc_frame.empty:
+                    auc_row = auc_frame.iloc[-1]
+                    auc_price = float(auc_row.get("current", 0.0) or 0.0)
+                    auc_vol = float(auc_row.get("volume", 0.0) or 0.0)
+                    if math.isfinite(auc_price) and auc_price > 0 and math.isfinite(auc_vol) and auc_vol >= 0:
+                        return {
+                            "price": auc_price,
+                            "volume": int(auc_vol),
+                            "high": auc_price,
+                            "low": auc_price,
+                            "paused": False,
+                            "open_window": True,
+                            "from_call_auction": True,
+                        }
+            except Exception:
+                pass
+
+        # 可选日线开盘回退（显式开启且明确非停牌）
+        if get_settings().options.get("daily_open_fallback"):
+            try:
+                day_frame = provider.get_price(
+                    security=security,
+                    start_date=day_str,
+                    end_date=day_str,
+                    frequency="daily",
+                    fields=["open", "high", "low", "volume", "paused"],
+                    fq=None,
+                    skip_paused=False,
                 )
-                self.engine.context._backtest_data_error = failure
-                raise failure from exc
+                if isinstance(day_frame, pd.DataFrame) and not day_frame.empty:
+                    d_row = day_frame.iloc[-1]
+                    d_price = float(d_row.get("open", 0.0) or 0.0)
+                    d_vol = float(d_row.get("volume", 0.0) or 0.0)
+                    d_paused = bool(d_row.get("paused", False))
+                    if not d_paused and math.isfinite(d_price) and d_price > 0 and math.isfinite(d_vol) and d_vol >= 0:
+                        return {
+                            "price": d_price,
+                            "volume": int(d_vol),
+                            "high": d_row.get("high", d_price),
+                            "low": d_row.get("low", d_price),
+                            "paused": False,
+                            "open_window": True,
+                            "from_daily_open": True,
+                        }
+            except Exception:
+                pass
+
+        if minute_exc is not None and self.engine.strict_data:
+            failure = BacktestDataError(
+                f"Required opening minute unavailable: security={security}, time={first}"
+            )
+            self.engine.context._backtest_data_error = failure
+            raise failure from minute_exc
         return None
 
     def volume_limit(self, volume):
@@ -206,18 +266,37 @@ class EquityLimitBook:
             self.engine._raise_if_backtest_data_error()
             return False
 
-    def fees(self, state, value):
-        """输入订单状态及累计成交额，返回累计佣金/税费，沿用引擎现金舍入。"""
+    def fees(self, state, value, shares=0):
+        """输入订单状态、累计成交额及可选累计股数，返回累计佣金/税费，沿用引擎现金舍入。"""
+        if not value:
+            return 0.0, 0.0
+        if get_settings().options.get("historical_china_fees"):
+            trade_date = state.get("trade_date")
+            if trade_date is None and self.engine.context is not None:
+                trade_date = self.engine.context.current_dt.date()
+            est_shares = int(shares) if shares else int(round(value / max(state["limit"], 1e-6)))
+            comm, tax, _ = self.engine._calculate_equity_fees(
+                security=state["security"],
+                is_buy=state["buy"],
+                notional=value,
+                shares=est_shares,
+                trade_date=trade_date,
+                sec_info=state.get("sec_info"),
+                commission_rate=state["rate"],
+                min_commission=state["minimum"],
+            )
+            return comm, tax
         rnd = self.engine._round_equity_cash
         return (
-            rnd(max(value * state["rate"], state["minimum"])) if value else 0.0,
+            rnd(max(value * state["rate"], state["minimum"])),
             rnd(value * state["tax_rate"]),
         )
 
     def reserve_amount(self, state, remaining):
         """输入状态及未成交数量，返回原限价下剩余资金需求，含未支付累计费用。"""
         value = remaining * state["limit"]
-        commission, tax = self.fees(state, state["value"] + value)
+        total_shares = int(state.get("filled_shares", 0)) + int(remaining)
+        commission, tax = self.fees(state, state["value"] + value, shares=total_shares)
         return self.engine._round_equity_cash(
             value + commission + tax - state["commission"] - state["tax"]
         )
@@ -247,10 +326,19 @@ class EquityLimitBook:
         amount = engine._calculate_order_amount(order, reference)
         buy = amount > 0
         config = engine._get_order_cost_config(order.security)
+        trade_date = (
+            order.add_time.date()
+            if getattr(order, "add_time", None) is not None
+            else engine.context.current_dt.date()
+        )
         state = dict(
+            security=order.security,
+            sec_info=info,
+            trade_date=trade_date,
             limit=limit,
             buy=buy,
             value=0.0,
+            filled_shares=0,
             commission=0.0,
             tax=0.0,
             reserved=0.0,
@@ -274,6 +362,14 @@ class EquityLimitBook:
                 else:
                     high = mid - 1
             quantity = low * 100
+            if (
+                get_settings().options.get("enforce_star_min_lot")
+                and is_star_market(order.security)
+                and 0 < quantity < 200
+            ):
+                order.status = OrderStatus.canceled
+                order.extra["cancel_reason"] = "below_star_min_lot"
+                return False
         else:
             pos = portfolio.positions.get(order.security)
             available = pos.closeable_amount if pos else 0
@@ -340,6 +436,12 @@ class EquityLimitBook:
         if quote.paused:
             order.extra["wait_reason"] = "paused"
             return
+        if (
+            get_settings().options.get("continuous_trading_window_only")
+            and self.engine._is_outside_continuous_window(now)
+        ):
+            order.extra["wait_reason"] = "outside_continuous_window"
+            return
         bar = self.bar(order.security, now, fq)
         if bar is None:
             self.engine._record_missing_minute(order, now)
@@ -382,6 +484,26 @@ class EquityLimitBook:
             ):
                 order.extra["wait_reason"] = "limit_not_reached"
                 return
+            if get_settings().options.get("pending_limit_recheck_limits"):
+                boundary = getattr(quote, "high_limit" if state["buy"] else "low_limit", 0) or 0
+                if boundary > 0:
+                    boundary = self.engine._round_to_tick(float(boundary), order.security)
+                    hit_limit = (
+                        (
+                            state["limit"] >= boundary - 1e-9
+                            or float(bar["price"]) >= boundary - 1e-9
+                            or float(extreme) >= boundary - 1e-9
+                        )
+                        if state["buy"]
+                        else (
+                            state["limit"] <= boundary + 1e-9
+                            or float(bar["price"]) <= boundary + 1e-9
+                            or float(extreme) <= boundary + 1e-9
+                        )
+                    )
+                    if hit_limit:
+                        order.extra["wait_reason"] = "one_sided_price_limit"
+                        return
             price, volume = state["limit"], bar["volume"]
         remaining = abs(order.amount) - order.filled
         quantity = min(remaining, self.volume_limit(volume))
@@ -395,7 +517,8 @@ class EquityLimitBook:
         portfolio = engine.context.portfolio
         value = quantity * price
         cumulative = state["value"] + value
-        commission, tax = self.fees(state, cumulative)
+        cumulative_shares = int(state.get("filled_shares", 0)) + int(quantity)
+        commission, tax = self.fees(state, cumulative, shares=cumulative_shares)
         fee, tax_delta = commission - state["commission"], tax - state["tax"]
         portfolio.available_cash += state["reserved"]
         portfolio.locked_cash -= state["reserved"]
@@ -417,14 +540,23 @@ class EquityLimitBook:
             pos.closeable_amount += quantity
             state["shares"] -= quantity
             pos.update_position(-quantity, price)
-            portfolio.available_cash += engine._round_equity_cash(value - fee - tax_delta)
+            proceeds = engine._round_equity_cash(value - fee - tax_delta)
+            if get_settings().options.get("sell_proceeds_next_bar"):
+                engine._credit_sell_proceeds(proceeds, now)
+            else:
+                portfolio.available_cash += proceeds
             if not pos.total_amount:
                 del portfolio.positions[order.security]
         pos.update_price(price)
         order.filled += quantity
         order.price = cumulative / order.filled
         order.commission = commission + tax
-        state.update(value=cumulative, commission=commission, tax=tax)
+        state.update(
+            value=cumulative,
+            filled_shares=cumulative_shares,
+            commission=commission,
+            tax=tax,
+        )
         order.extra.pop("wait_reason", None)
         order.extra["fill_price"] = price
         engine._trade_seq += 1
