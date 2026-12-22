@@ -85,6 +85,8 @@ class _OrderListConn(_FakeConn):
         if action == "broker.orders":
             return [
                 {"order_id": "oid-submitted", "status": "submitted"},
+                {"order_id": "oid-partial", "status": "partly_filled"},
+                {"order_id": "oid-closed", "status": "partly_canceled"},
                 {"order_id": "oid-filled", "status": "filled"},
             ]
         return dict(self.response)
@@ -423,7 +425,19 @@ def test_remote_qmt_broker_get_open_orders_includes_submitted(monkeypatch):
 
     orders = broker.get_open_orders()
 
-    assert [item["order_id"] for item in orders] == ["oid-submitted"]
+    assert [item["order_id"] for item in orders] == ["oid-submitted", "oid-partial"]
+
+
+def test_remote_recovered_cancel_keeps_original_identity():
+    """无输入返回；模拟迟到受理后撤余量，只透传原单号、原主键及交易日，且仅写一次。"""
+    broker = RemoteQmtBroker("demo", config={"token": "test"})
+    broker._connection = _FakeConn(response={"order_id": "late", "status": "partly_canceled"})
+    recovered = {"order_id": "late", "local_order_id": 31, "broker_trade_day": "2026-09-17"}
+    broker.remember_recovered_order("late", recovered)
+    broker._cancel_sync("late")
+    [(action, request)] = broker._connection.requests
+    assert action == "broker.cancel_order"
+    assert {name: request[name] for name in recovered} == recovered
 
 
 def test_order_identity_rejects_cached_raw_collision_and_allows_explicit_pk():

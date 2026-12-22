@@ -303,13 +303,14 @@ class Portfolio:
         positions: 持仓字典
         positions_value: 持仓市值
         subportfolios: 子账户字典
+        futures_account: 可选期货账本
+        dividend_receivable: 应收分红
     """
 
     total_value: float = 100000.0
     available_cash: float = 100000.0
     transferable_cash: float = 100000.0
     locked_cash: float = 0.0
-    dividend_receivable: float = 0.0
     starting_cash: float = 100000.0
     positions: Dict[str, Position] = field(default_factory=SecurityPositionMap)
     positions_value: float = 0.0
@@ -320,6 +321,9 @@ class Portfolio:
     # 风险指标
     returns: float = 0.0  # 当日收益
     daily_returns: float = 0.0  # 当日收益率
+
+    # 新增字段放在已有位置参数之后，保持旧策略构造语义。
+    dividend_receivable: float = 0.0
 
     def __post_init__(self):
         """初始化子账户"""

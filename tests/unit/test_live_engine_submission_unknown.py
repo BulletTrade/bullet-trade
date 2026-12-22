@@ -11,28 +11,37 @@ from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pytest
+
 from bullet_trade.core.globals import reset_globals
 from bullet_trade.core.live_engine import LiveEngine
 from bullet_trade.core.live_runtime import init_live_runtime
 from bullet_trade.core.models import OrderStatus
-from bullet_trade.core.orders import LimitOrderStyle, clear_order_queue, order
+from bullet_trade.core.orders import LimitOrderStyle, cancel_order, clear_order_queue, order
 from bullet_trade.core.runtime import set_current_engine
 from bullet_trade.remote import RemoteSubmissionUnknownError
+from bullet_trade.server.adapters.big_qmt import _ensure_gateway_submission_identity
 
 
-def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path):
-    """输入临时目录，无返回；实际订单处理两轮只写一次，未知保持待确认而非拒绝。"""
+@pytest.mark.parametrize("identity", ["original", "big_qmt"])
+def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path, identity):
+    """输入临时目录及柜台回显类型，无返回；未知不重发，迟到部分成交可按柜台号查撤。"""
     reset_globals()
     clear_order_queue()
     path = tmp_path / "strategy.py"
     path.write_text("def initialize(context):\n    pass\n")
     runtime = str(tmp_path / "runtime")
     init_live_runtime(runtime)
-    unknown = RemoteSubmissionUnknownError("broker.place_order", "original-key", {})
+    unknown = RemoteSubmissionUnknownError(
+        "broker.place_order", "original-key", {"account_key": "a"}
+    )
+    rows = []
     broker = SimpleNamespace(
         buy=AsyncMock(side_effect=unknown),
+        cancel_order=AsyncMock(return_value=True),
+        account_key="a",
         get_positions=lambda: [],
-        get_orders=lambda: [],
+        get_orders=lambda: rows,
         get_trades=lambda: [],
         supports_account_sync=lambda: False,
     )
@@ -62,6 +71,63 @@ def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path):
         assert request.status is OrderStatus.new
         assert request.extra["submission_state"] == "unknown"
         assert request.extra["idempotency_key"] == "original-key"
+
+        partial = dict(
+            order_id="late",
+            account_key="a",
+            security="510300.SH",
+            side="BUY",
+            amount=100,
+            filled=40,
+            status="partly_filled",
+        )
+        customer = {"idempotency_key": "original-key"}
+        _ensure_gateway_submission_identity(customer)
+        if identity == "big_qmt":
+            partial["raw"] = {"m_strUserOrderId": customer["qmt_user_order_id"]}
+        else:
+            partial["idempotency_key"] = "original-key"
+
+        for invalid in (
+            [
+                dict(
+                    partial,
+                    raw={},
+                    idempotency_key=None,
+                    order_remark=request.extra["order_remark"],
+                )
+            ],
+            [dict(partial, account_key="b")],
+            [dict(partial, side="SELL")],
+            [dict(partial, security="510500.SH")],
+            [dict(partial, amount=200)],
+            [dict(partial, qmt_user_order_id="BT-other")],
+            [dict(partial, raw={"m_strUserOrderId": "BT-other"})],
+            [dict(partial, sub_account_id="other")],
+            [partial, dict(partial, order_id="other")],
+        ):
+            rows[:] = invalid
+            assert request.order_id in engine.get_open_orders()
+            assert request.extra["submission_state"] == "unknown"
+        rows[:] = [partial]
+        broker.account_key = "b"
+        engine.get_orders()
+        assert request.extra["submission_state"] == "unknown"
+        broker.account_key = "a"
+        assert engine.get_open_orders()[request.order_id] is request
+        assert request.status is OrderStatus.filling and request.filled == 40
+        assert request.extra["submission_state"] == "accepted"
+        assert not engine.get_orders(from_broker=True)["late"].extra["is_external"]
+        if identity == "big_qmt":
+            assert cancel_order(request)
+            broker.cancel_order.assert_awaited_once_with("late")
+            rows[:] = [dict(order_id="late", status="partly_canceled", filled=40)]
+        else:
+            rows[:] = [dict(order_id="late", status="filled", filled=100)]
+        assert not engine.get_open_orders()
+        assert request.filled == rows[0]["filled"]
+        assert request.status.value == rows[0]["status"]
+        assert broker.buy.await_count == 1
     finally:
         set_current_engine(None)
         clear_order_queue()

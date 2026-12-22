@@ -194,11 +194,11 @@ class AccountRouter:
         return accounts
 
     def get(self, key: Optional[str]) -> AccountContext:
-        if key and key in self._accounts:
-            return self._accounts[key]
-        if "default" in self._accounts:
-            return self._accounts["default"]
-        raise KeyError("未配置有效的 account_key")
+        """按配置别名返回账户；未指定时选默认账户，指定的别名不存在则抛出 KeyError。"""
+        target = key or "default"
+        if target not in self._accounts:
+            raise KeyError("未配置有效的 account_key")
+        return self._accounts[target]
 
     async def attach_handle(self, key: str, handle: object) -> None:
         async with self.lock:

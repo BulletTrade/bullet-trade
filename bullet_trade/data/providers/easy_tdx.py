@@ -927,9 +927,11 @@ class EasyTdxProvider(DataProvider):
         target_index: pd.DatetimeIndex,
         *,
         ref_date: Optional[Union[str, datetime, Date]] = None,
+        mode: str = "pre",
     ) -> pd.Series:
-        """输入行情客户端、证券、目标索引与参考日，返回累计前复权因子。
+        """输入行情客户端、证券、目标索引、参考日及复权模式，返回复权因子。
 
+        前复权只构造目标行情与参考日之间的相对因子；其他模式保留累计因子及原点校验。
         目标索引为空时返回空序列。读取原始行情或权益事件失败、原始日线缺失时
         抛出 RuntimeError；权益无效或除权乘数无法计算时抛出 ValueError。
         """
@@ -953,10 +955,26 @@ class EasyTdxProvider(DataProvider):
             return pd.Series(dtype="float64")
         daily_days = pd.DatetimeIndex(daily.index.normalize()).drop_duplicates().sort_values()
         factor_by_day = pd.Series(1.0, index=daily_days, dtype="float64")
+        reference = ref_ts.normalize() if ref_ts is not None else daily_days[-1]
+        visible_days = daily_days[daily_days <= reference]
+        if visible_days.empty:
+            raise RuntimeError("easy_tdx 复权参考日早于已知历史")
+        reference_day = visible_days[-1]
+        if mode == "pre":
+            # 与下方对齐规则一致：非交易日取前一日，早于已知历史则取首日。
+            positions = daily_days.get_indexer(target_ts.normalize(), method="ffill")
+            effective_days = daily_days[np.maximum(positions, 0)]
+            relative_start = min(effective_days.min(), reference_day)
+            relative_end = max(effective_days.max(), reference_day)
         origin_complete = True
         for _, event in events.iterrows():
             event_day = pd.Timestamp(event["date"]).normalize()
             if event_day > horizon:
+                continue
+            if mode == "pre" and not relative_start < event_day <= relative_end:
+                # 区间外事件在目标与参考日的比值中抵消，不校验其金额及比例。
+                if event_day <= relative_start:
+                    origin_complete = False
                 continue
             cash, bonus, rights, price, _ = self._xdxr_values(event, security)
             before = daily_raw[daily_raw.index < event_day]
@@ -986,11 +1004,7 @@ class EasyTdxProvider(DataProvider):
         aligned = factor_by_day.reindex(target_days, method="ffill")
         aligned = aligned.bfill().fillna(1.0)
         result = pd.Series(aligned.to_numpy(dtype="float64"), index=target_index, dtype="float64")
-        reference = ref_ts.normalize() if ref_ts is not None else daily_days[-1]
-        visible = factor_by_day.loc[factor_by_day.index <= reference]
-        if visible.empty:
-            raise RuntimeError("easy_tdx 复权参考日早于已知历史")
-        result.attrs["reference_factor"] = float(visible.iloc[-1])
+        result.attrs["reference_factor"] = float(factor_by_day.loc[reference_day])
         result.attrs["origin_factor"] = float(factor_by_day.iloc[0])
         result.attrs["origin_complete"] = origin_complete
         return result
@@ -1172,6 +1186,7 @@ class EasyTdxProvider(DataProvider):
                     sec,
                     pd.DatetimeIndex(frame.index),
                     ref_date=pre_factor_ref_date,
+                    mode=mode,
                 )
                 if factor.empty:
                     raise RuntimeError("easy_tdx 无法构造复权因子，不能静默切换到其他复权算法")

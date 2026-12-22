@@ -349,9 +349,15 @@ class RemoteQmtBroker(BrokerBase):
         )
 
     def get_positions(self) -> List[Dict[str, Any]]:
-        payload = self._base_payload()
-        resp = self._connection.request("broker.positions", payload)
-        return resp or []
+        """无输入，返回原账户持仓；仅明确的空列表代表空仓。"""
+        return self._read_rows("broker.positions", self._base_payload())
+
+    def _read_rows(self, action: str, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """按动作和原路由查询明细，返回列表；远端未返回列表时报告查询异常。"""
+        rows = self._connection.request(action, payload)
+        if not isinstance(rows, list):
+            raise ValueError(f"{action} 未返回明细列表")
+        return rows
 
     def get_orders(
         self,
@@ -369,14 +375,13 @@ class RemoteQmtBroker(BrokerBase):
             payload["status"] = getattr(status, "value", status)
         if from_broker:
             payload["from_broker"] = True
-        resp = self._connection.request("broker.orders", payload)
-        return resp or []
+        return self._read_rows("broker.orders", payload)
 
     def get_open_orders(self) -> List[Dict[str, Any]]:
         orders = self.get_orders()
         if not orders:
             return []
-        open_states = {"new", "submitted", "open", "filling", "canceling"}
+        open_states = {"new", "submitted", "open", "filling", "partly_filled", "canceling"}
         return [row for row in orders if str(row.get("status")) in open_states]
 
     def get_trades(
@@ -389,8 +394,7 @@ class RemoteQmtBroker(BrokerBase):
             payload["order_id"] = order_id
         if security:
             payload["security"] = security
-        resp = self._connection.request("broker.trades", payload)
-        return resp or []
+        return self._read_rows("broker.trades", payload)
 
     async def buy(
         self,
@@ -444,8 +448,8 @@ class RemoteQmtBroker(BrokerBase):
         return True
 
     def sync_orders(self) -> List[Dict[str, Any]]:
-        payload = self._base_payload()
-        return self._connection.request("broker.orders", payload)
+        """无输入，按当前账户返回委托列表，失败沿用普通查询的异常语义。"""
+        return self.get_orders()
 
     def sync_account(self) -> Dict[str, Any]:
         """同步账户快照，兼容 LiveEngine 需要的现金+持仓联合视图。"""
@@ -901,6 +905,10 @@ class RemoteQmtBroker(BrokerBase):
         payload["order_id"] = order_id
         payload.update({"local_order_id": local_order_id} if local_order_id is not None else self._local_order_identity(order_id))
         return self._connection.request("broker.order_status", payload)
+
+    def remember_recovered_order(self, order_id: str, response: Dict[str, Any]) -> None:
+        """输入认回的柜台号及委托，留存撤单用的原主键和交易日；不发送请求，无返回。"""
+        self._remember_order_response(order_id, dict(response))
 
     def _remember_order_response(self, order_id: str, response: Dict[str, Any]) -> None:
         """保存受理事实；输入柜台号/响应，无返回，同号不同主键记为歧义且不自动选最后一笔。"""

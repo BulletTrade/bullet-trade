@@ -38,7 +38,9 @@ from .events import (
     TradingDayStartEvent,
 )
 from .globals import g, log
-from .models import Context, Portfolio, Position, Order, Trade, OrderStyle, OrderStatus
+from .models import (
+    Context, Portfolio, Position, Order, Trade, OrderStyle, OrderStatus, security_code_aliases,
+)
 from .runtime import set_current_engine
 from .scheduler import (
     get_market_periods,
@@ -72,6 +74,7 @@ from ..utils.env_loader import (
 )
 from ..broker import BrokerBase, create_broker
 from ..remote import RemoteSubmissionUnknownError
+from ..remote.submission import find_submission_order
 from ..market_data import (
     CapabilityRequest,
     DataCapabilityUnavailableError,
@@ -283,6 +286,7 @@ class LiveEngine:
         self._orders: Dict[str, Order] = {}
         self._trades: Dict[str, Trade] = {}
         self._broker_order_index: Dict[str, str] = {}
+        self._pending_submissions: Dict[str, Tuple[Order, _ResolvedOrder, Dict[str, Any]]] = {}
         self._order_snapshot_debug_signatures: Dict[str, Tuple[Any, ...]] = {}
         self._calendar_guard = TradingCalendarGuard(self.config)
         self._initial_nav_synced: bool = False
@@ -1106,6 +1110,8 @@ class LiveEngine:
                     order.extra.update(
                         submission_state="unknown", idempotency_key=exc.idempotency_key
                     )
+                    route = {k: exc.request_payload.get(k) for k in ("account_key", "sub_account_id")}
+                    self._pending_submissions.setdefault(exc.idempotency_key, (order, plan, route))
                     log.warning("委托结果待柜台确认 %s；仅按原号查询，不重发", order.security)
                 except LiveRuntimePersistenceError:
                     raise
@@ -1262,6 +1268,8 @@ class LiveEngine:
         return str(status)
 
     def _coerce_status(self, status: object) -> object:
+        if status == "partly_filled":
+            return OrderStatus.filling
         if isinstance(status, OrderStatus):
             return status
         try:
@@ -1590,9 +1598,46 @@ class LiveEngine:
                 resolved_cost=resolved_cost,
             )
 
+    def _reconcile_pending_submissions(self, snapshots: List[Dict[str, Any]]) -> None:
+        """从原查询快照认回结果未知的委托，登记柜台号；无返回、不重发、不另查柜台。"""
+        for key, (order, plan, route) in list(self._pending_submissions.items()):
+            row = find_submission_order(key, snapshots)
+            if not row:
+                continue
+            broker_id = str(row.get("order_id") or row.get("entrust_id") or "")
+            if (
+                not broker_id
+                or broker_id.startswith("submit_unknown:")
+                or broker_id in self._broker_order_index
+            ):
+                continue
+            if any(getattr(self.broker, k, v) != v for k, v in route.items()):
+                continue
+            if row.get("account_key") and row["account_key"] != (route["account_key"] or "default"):
+                continue
+            # 服务器解析“子账号@主账号”后，列表里只回显子账号。
+            sub = (route["sub_account_id"] or "").partition("@")[0]
+            if row.get("sub_account_id") and row["sub_account_id"] not in (sub, route["sub_account_id"]):
+                continue
+            if row.get("security") not in security_code_aliases(plan.security):
+                continue
+            if self._snapshot_is_buy(row) != plan.is_buy:
+                continue
+            if self._maybe_float(row.get("amount") or row.get("volume")) != plan.amount:
+                continue
+            remember = getattr(self.broker, "remember_recovered_order", None)
+            if callable(remember):
+                remember(broker_id, row)
+            order._broker_order_id = broker_id
+            order.extra["submission_state"] = "accepted"
+            self._register_order(order)
+            del self._pending_submissions[key]
+
     def _apply_order_snapshots(self, snapshots: List[Dict[str, Any]]) -> None:
         if not snapshots:
             return
+        if self._pending_submissions:
+            self._reconcile_pending_submissions(snapshots)
         for snap in snapshots:
             if not isinstance(snap, dict):
                 continue

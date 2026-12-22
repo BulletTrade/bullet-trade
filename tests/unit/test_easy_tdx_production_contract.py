@@ -422,6 +422,79 @@ def test_factor_matches_applied_reference_ratio(provider):
     assert result.factor.tolist() == pytest.approx([1.0, 1.0 / 0.9])
 
 
+@pytest.mark.parametrize("mode", ["pre", "post", "none"])
+def test_old_unsupported_event_only_skipped_for_relative_pre(provider, monkeypatch, mode):
+    """输入两天2026日线和2017年缺比例扩缩股，无返回；仅前复权可排除无关事件。"""
+    provider._client.bars = provider._client.bars.iloc[:2].copy()
+    provider._client.bars["datetime"] = pd.to_datetime(["2026-09-07", "2026-09-08"])
+    events = pd.DataFrame([{"date": pd.Timestamp("2017-01-03"), "category": 11}])
+    monkeypatch.setattr(provider, "_fetch_xdxr_events", lambda *_: events)
+    if mode != "pre":
+        with pytest.raises(ValueError, match="category=11"):
+            provider.get_price(
+                "000001.XSHE", fields=["close", "factor"], fq=mode,
+                pre_factor_ref_date="2026-09-08",
+            )
+        return
+
+    index = pd.DatetimeIndex(provider._client.bars["datetime"])
+    factors = provider._build_factor_for_index(
+        provider._client, "000001.XSHE", index, ref_date="2026-09-08",
+    )
+    assert factors.tolist() == [1.0, 1.0]
+    result = provider.get_price(
+        "000001.XSHE", fields=["close", "factor"], fq=mode,
+        pre_factor_ref_date="2026-09-08",
+    )
+    assert result.factor.tolist() == [1.0, 1.0]
+    assert result.close.tolist() == [10.0, 9.0]
+
+
+def test_pre_factor_skips_events_at_start_and_after_reference(provider, monkeypatch):
+    """输入首日及锚点之后无比例的事件，中间合法派息，无返回；比值只反映派息。"""
+    events = CashEventClient().get_xdxr_info(0, "000001")
+    unsupported = pd.DataFrame([
+        {"date": pd.Timestamp("2024-01-02"), "category": 11},
+        {"date": pd.Timestamp("2024-01-04"), "category": 11},
+        {"date": pd.Timestamp("2030-01-04"), "category": 11},
+    ])
+    events = pd.concat([events, unsupported], ignore_index=True)
+    monkeypatch.setattr(provider, "_fetch_xdxr_events", lambda *_: events)
+    result = provider.get_price(
+        "000001.XSHE", start_date="2024-01-02", end_date="2024-01-02",
+        fields=["close", "factor"], fq="pre", pre_factor_ref_date="2024-01-03",
+    )
+    assert result.factor.tolist() == pytest.approx([0.9])
+    assert result.close.tolist() == pytest.approx([9.0])
+
+
+@pytest.mark.parametrize(
+    ("target", "reference"), [("2024-01-02", "2024-01-03"), ("2024-01-03", "2024-01-02")],
+)
+@pytest.mark.parametrize("category", [1, 11])
+def test_pre_factor_rejects_missing_event_inside_relative_window(
+    provider, monkeypatch, target, reference, category,
+):
+    """输入缺少权益数值的事件、目标日及锚点，无返回；双向比值均不能忽略该事件。"""
+    events = pd.DataFrame([{"date": pd.Timestamp("2024-01-03"), "category": category}])
+    monkeypatch.setattr(provider, "_fetch_xdxr_events", lambda *_: events)
+    with pytest.raises(ValueError, match="category=11|金额或比例"):
+        provider.get_price(
+            "000001.XSHE", start_date=target, end_date=target,
+            fields=["close", "factor"], fq="pre", pre_factor_ref_date=reference,
+        )
+
+
+def test_post_factor_keeps_absolute_origin_for_short_query(provider):
+    """输入分红日之后的短窗口，无返回；后复权保留分红日起点以来的绝对累计因子。"""
+    result = provider.get_price(
+        "000001.XSHE", start_date="2024-01-04", end_date="2024-01-04",
+        fields=["close", "factor"], fq="post",
+    )
+    assert result.factor.tolist() == pytest.approx([1.0 / 0.9])
+    assert result.close.tolist() == [10.56]
+
+
 def test_empty_factor_does_not_switch_algorithms(provider, monkeypatch):
     """输入复权因子缺失，期望明确失败且不调用SDK复权；无外部副作用。"""
 

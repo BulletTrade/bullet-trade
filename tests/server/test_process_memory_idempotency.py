@@ -257,6 +257,22 @@ def _place_payload(
 
 
 @pytest.mark.asyncio
+async def test_explicit_unknown_route_never_writes_to_default() -> None:
+    """无输入返回；验证写错目标不触发柜台，省略目标或指定有效别名均按原配置下单。"""
+    app, broker = _build_app()
+    app.router = AccountRouter([AccountConfig(key="desk", account_id="parent")])
+    payload = _place_payload("route-a")
+    payload["account_key"] = "typo"
+    with pytest.raises(KeyError, match="account_key"):
+        await app._dispatch_broker(_Session(), "place_order", payload)
+    assert not broker.place_calls and not app._idempotency_cache
+    payload.pop("account_key")
+    await app._dispatch_broker(_Session(), "place_order", payload)
+    await app._dispatch_broker(_Session(), "place_order", dict(_place_payload("route-b"), account_key="desk"))
+    assert [call["account_key"] for call in broker.place_calls] == ["desk", "desk"]
+
+
+@pytest.mark.asyncio
 async def test_server_writes_without_journal_configuration() -> None:
     """没有任何 journal 路径时，下单仍应进入一次 native writer。"""
 
