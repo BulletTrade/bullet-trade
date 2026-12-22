@@ -519,13 +519,14 @@ def _stock_engine(monkeypatch, *, price: float = 10.0, cash: float = 200000.0) -
     engine.test_price = price
 
     def prices(**kwargs):
-        """输入分钟或日量请求，返回同一时刻的足量测试行情；无外部访问。"""
+        """输入分钟或日线请求，返回同一时刻的足量测试行情；无外部访问。"""
         stamp = pd.Timestamp(engine.context.current_dt)
         if kwargs.get("frequency") == "daily":
             stamp = stamp.normalize()
         return pd.DataFrame(
-            {"close": [engine.test_price], "high": [engine.test_price],
-             "low": [engine.test_price], "volume": [1000000]}, index=[stamp]
+            {"open": [engine.test_price], "close": [engine.test_price],
+             "high": [engine.test_price], "low": [engine.test_price],
+             "volume": [1000000], "paused": [False]}, index=[stamp]
         )
 
     monkeypatch.setattr("bullet_trade.core.engine.api_get_price", prices)

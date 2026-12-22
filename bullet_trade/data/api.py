@@ -1771,14 +1771,15 @@ class BacktestCurrentData:
 
     def __getitem__(self, security: str) -> SecurityUnitData:
         current_dt = self._context.current_dt
-        cache_key = (security, current_dt)
+        before_close_exec = bool(getattr(self._context, "_before_close_execution", False))
+        cache_key = (security, current_dt, before_close_exec)
         data_session = None
         if not _is_live_mode():
             data_session = get_current_backtest_data_session()
         if data_session is not None:
             data_session.advance_bar(current_dt)
             session_value = data_session.get_current_bar_value(
-                ("current_data", security, current_dt)
+                ("current_data", security, current_dt, before_close_exec)
             )
             if session_value is not None:
                 return session_value
@@ -1800,21 +1801,49 @@ class BacktestCurrentData:
                 pre_open = Time(9, 25)
                 use_min = bool(ct is not None and m_start <= ct < m_end)
                 use_open = bool(ct is not None and pre_open <= ct < m_start)
-                return {"use_minute": use_min, "use_open_window": use_open, "current_date": cd}
+                is_pre_open = bool(ct is not None and ct < pre_open)
+                return {
+                    "use_minute": use_min,
+                    "use_open_window": use_open,
+                    "is_pre_open": is_pre_open,
+                    "current_date": cd,
+                }
+
+            from ..core.futures_account import is_futures_security
 
             win = _decide_window(current_dt)
             use_minute = win["use_minute"]
             use_open_price_window = win["use_open_window"]
+            is_equity_pre_open = bool(win["is_pre_open"] and not is_futures_security(security))
             current_date = win["current_date"]
+            bt_freq = str(_get_setting("backtest_frequency") or "").strip().lower()
+            is_intraday_bt = bt_freq in ("minute", "1m", "5m", "5min", "5minute")
+            close_pre_exec_equity = bool(before_close_exec and not is_futures_security(security))
+            minute_end_override: Any = None
+            if close_pre_exec_equity:
+                # 15:00 收盘撮合前回调严禁暴露今日收盘价或 15:00 最后一根 bar 的收盘价：
+                # 分钟/5m 回测仅可见 14:59 / 14:55 已完成 bar，日频回测仅可见当日开盘价。
+                if is_intraday_bt and isinstance(current_dt, datetime):
+                    step_min = 5 if bt_freq in ("5m", "5min", "5minute") else 1
+                    use_minute = True
+                    use_open_price_window = False
+                    minute_end_override = current_dt - timedelta(minutes=step_min)
+                else:
+                    use_minute = False
+                    use_open_price_window = True
 
             use_real_price = _get_setting("use_real_price")
             force_no_engine = _get_setting("force_no_engine")
             fields = ["open", "close", "high_limit", "low_limit", "paused"]
 
-            def _build_fetch_kwargs(freq_text: str, req_fields: Optional[List[str]] = None) -> Dict[str, Any]:
+            def _build_fetch_kwargs(
+                freq_text: str,
+                req_fields: Optional[List[str]] = None,
+                end_override: Any = None,
+            ) -> Dict[str, Any]:
                 kw = dict(
                     security=security,
-                    end_date=current_dt,
+                    end_date=end_override if end_override is not None else current_dt,
                     frequency=freq_text,
                     fields=req_fields if req_fields is not None else fields,
                     count=1,
@@ -1830,11 +1859,10 @@ class BacktestCurrentData:
                 return kw
 
             if use_minute:
-                bt_freq = str(_get_setting("backtest_frequency") or "").strip().lower()
                 intraday_freq = "5m" if bt_freq in ("5m", "5min", "5minute") else "minute"
                 try:
                     df = _call_provider_get_price_with_security_fallback(
-                        **_build_fetch_kwargs(intraday_freq)
+                        **_build_fetch_kwargs(intraday_freq, end_override=minute_end_override)
                     )
                 except Exception as intraday_exc:
                     # 本地分钟/5m 表不含 high_limit/low_limit/paused，回退只取价量并从日线补涨跌停与停牌状态
@@ -1844,7 +1872,11 @@ class BacktestCurrentData:
                         or getattr(_get_default_provider(), "name", "") == "bullet_data"
                     ):
                         df = _call_provider_get_price_with_security_fallback(
-                            **_build_fetch_kwargs(intraday_freq, ["open", "close"])
+                            **_build_fetch_kwargs(
+                                intraday_freq,
+                                ["open", "close"],
+                                end_override=minute_end_override,
+                            )
                         )
                         if isinstance(df, pd.DataFrame) and not df.empty:
                             try:
@@ -1867,13 +1899,26 @@ class BacktestCurrentData:
                                 pass
                     else:
                         raise
+            elif is_equity_pre_open:
+                prev_day = getattr(self._context, "previous_date", None)
+                if prev_day is None and current_date is not None:
+                    prev_day = current_date - timedelta(days=1)
+                df = _call_provider_get_price_with_security_fallback(
+                    **_build_fetch_kwargs("daily", end_override=prev_day)
+                )
+            elif close_pre_exec_equity:
+                # 15:00 撮合前日频仅读取开盘/涨跌停/停牌，绝不读取当日 close
+                df = _call_provider_get_price_with_security_fallback(
+                    **_build_fetch_kwargs("daily", ["open", "high_limit", "low_limit", "paused"])
+                )
             else:
                 df = _call_provider_get_price_with_security_fallback(**_build_fetch_kwargs("daily"))
 
             if not df.empty:
                 if "time" in df.columns and "code" in df.columns:
                     row = df.iloc[-1]
-                    close_price = float(row["close"]) if pd.notna(row["close"]) else 0.0
+                    close_val = row.get("close")
+                    close_price = float(close_val) if pd.notna(close_val) else 0.0
                     high_limit = (
                         float(row.get("high_limit", 0.0))
                         if pd.notna(row.get("high_limit", 0.0))
@@ -1887,7 +1932,8 @@ class BacktestCurrentData:
                     paused = bool(row.get("paused", False))
                 else:
                     row = df.iloc[-1]
-                    close_price = float(row["close"]) if pd.notna(row["close"]) else 0.0
+                    close_val = row.get("close")
+                    close_price = float(close_val) if pd.notna(close_val) else 0.0
                     if "high_limit" in row:
                         high_limit = (
                             float(row.get("high_limit", 0.0))
@@ -1918,33 +1964,49 @@ class BacktestCurrentData:
                     row_timestamp = df.index[-1].to_timestamp()
 
                 row_date = row_timestamp.date() if row_timestamp else None
-                should_use_open = (
-                    open_price is not None
-                    and use_open_price_window
-                    and current_date is not None
-                    and row_date == current_date
-                )
-                last_price = open_price if should_use_open else close_price
+                if is_equity_pre_open and current_date is not None and row_date is not None and row_date >= current_date:
+                    # 盘前严禁泄露当日尚未形成的开盘价或收盘价
+                    data = SecurityUnitData(security=security, last_price=0.0, day_open=0.0)
+                elif use_minute and row_timestamp is not None and isinstance(current_dt, datetime) and pd.Timestamp(row_timestamp) > pd.Timestamp(current_dt):
+                    # 盘中分钟行情不得使用未来时间戳补缺
+                    data = SecurityUnitData(security=security, last_price=0.0, day_open=0.0)
+                elif not use_minute and current_date is not None and row_date is not None and row_date > current_date:
+                    # 日线窗口不得使用未来交易日补缺
+                    data = SecurityUnitData(security=security, last_price=0.0, day_open=0.0)
+                else:
+                    if (
+                        use_open_price_window
+                        and current_date is not None
+                        and row_date == current_date
+                    ):
+                        # 开盘窗当日缺失 open 时绝不回退到当日 close
+                        last_price = (
+                            open_price
+                            if open_price is not None and math.isfinite(open_price) and open_price > 0
+                            else 0.0
+                        )
+                    else:
+                        last_price = close_price
 
-                high_limit, low_limit = _apply_limit_fallback(
-                    security,
-                    current_dt,
-                    last_price,
-                    high_limit,
-                    low_limit,
-                    use_real_price,
-                    force_no_engine,
-                )
+                    high_limit, low_limit = _apply_limit_fallback(
+                        security,
+                        current_dt,
+                        last_price,
+                        high_limit,
+                        low_limit,
+                        use_real_price,
+                        force_no_engine,
+                    )
 
-                data = SecurityUnitData(
-                    security=security,
-                    last_price=last_price,
-                    high_limit=high_limit,
-                    low_limit=low_limit,
-                    paused=paused,
-                    # 分钟 bar 的 open 是当分钟开盘价，不能当作当日开盘价
-                    day_open=0.0 if use_minute else float(open_price or 0.0),
-                )
+                    data = SecurityUnitData(
+                        security=security,
+                        last_price=last_price,
+                        high_limit=high_limit,
+                        low_limit=low_limit,
+                        paused=paused,
+                        # 分钟 bar 的 open 是当分钟开盘价，不能当作当日开盘价；盘前不暴露当日开盘价
+                        day_open=0.0 if (use_minute or is_equity_pre_open) else float(open_price or 0.0),
+                    )
             else:
                 data = SecurityUnitData(security=security, last_price=0.0)
                 log.debug(f"{security}无数据")
@@ -1956,7 +2018,9 @@ class BacktestCurrentData:
 
         self._cache[cache_key] = data
         if data_session is not None:
-            data_session.set_current_bar_value(("current_data", security, current_dt), data)
+            data_session.set_current_bar_value(
+                ("current_data", security, current_dt, before_close_exec), data
+            )
         return data
 
     def __contains__(self, security: str) -> bool:
@@ -2526,6 +2590,245 @@ def _coerce_price_result_to_dataframe(result: Any) -> pd.DataFrame:
         return pd.DataFrame()
 
 
+def _is_equity_strategy_backtest_context(security: Any) -> bool:
+    """判断当前是否处于非实盘、非内部预取且针对非期货权益标的的回测策略上下文。
+
+    Args:
+        security: 单个证券代码或证券代码序列。
+
+    Returns:
+        bool: 仅在回测策略侧查询权益标的时返回 True；实盘、研究环境（无上下文）、
+            内部预取或包含期货标的时均返回 False。
+    """
+    if _current_context is None or _is_live_mode() or _replay_prefetch_depth:
+        return False
+    from ..core.futures_account import is_futures_security
+
+    sec_list = [security] if isinstance(security, str) else list(security or [])
+    return bool(sec_list) and not any(is_futures_security(str(item)) for item in sec_list)
+
+
+def _resolve_equity_backtest_bar_end_dt(
+    security: Any,
+    end_dt: datetime,
+    freq: str,
+    fields: Optional[List[str]],
+    avoid_future: bool,
+    *,
+    start_date: Any = None,
+) -> Tuple[datetime, bool]:
+    """统一校验或截断权益回测策略侧 K 线查询的可见截止时刻（供 get_price 与 get_bars 共用）。
+
+    Args:
+        security: 证券代码或代码列表。
+        end_dt: 解析后的截止时刻。
+        freq: 标准化频率字符串（含 'd' 为日频，含 'm' 为分钟/5m）。
+        fields: 请求字段列表；为 None 时按默认 OHLCV+money 字段检查。
+        avoid_future: 当前是否启用 avoid_future_data=True。
+        start_date: 可选开始日期，用于判断截断后区间是否变为空。
+
+    Returns:
+        Tuple[datetime, bool]: (安全截止时刻, 是否应直接返回空结果)。
+
+    Raises:
+        FutureDataError: avoid_future=True 且请求了当前尚未完结的当日字段或 15:00 收盘前最后一根 bar。
+    """
+    if not _is_equity_strategy_backtest_context(security):
+        return end_dt, False
+
+    current_dt = _current_context.current_dt
+    before_close_exec = bool(getattr(_current_context, "_before_close_execution", False))
+    freq_lower = str(freq or "").strip().lower()
+    effective_fields = (
+        [f for f in fields if f != "date"]
+        if fields is not None
+        else ["open", "close", "high", "low", "volume", "money"]
+    )
+
+    if before_close_exec and "m" in freq_lower and isinstance(end_dt, datetime) and end_dt >= current_dt:
+        if avoid_future:
+            raise FutureDataError(
+                f"avoid_future_data=True时，收盘撮合前不能读取当日收盘最后一根bar({end_dt})"
+            )
+        step_min = 5 if freq_lower in ("5m", "5min", "5minute") else 1
+        clamped = current_dt - timedelta(minutes=step_min)
+        if start_date is not None:
+            try:
+                if pd.to_datetime(start_date) > clamped:
+                    return clamped, True
+            except Exception:
+                pass
+        return clamped, False
+
+    if "d" in freq_lower and end_dt.date() >= current_dt.date():
+        cur_time = current_dt.time()
+        if cur_time < Time(9, 30):
+            blocked_daily_fields = {
+                "open",
+                "close",
+                "high",
+                "low",
+                "volume",
+                "money",
+                "avg",
+                "price",
+            }
+        elif cur_time < Time(15, 0) or (cur_time == Time(15, 0) and before_close_exec):
+            blocked_daily_fields = {
+                "close",
+                "high",
+                "low",
+                "volume",
+                "money",
+                "avg",
+                "price",
+            }
+        else:
+            blocked_daily_fields = set()
+
+        if blocked_daily_fields and (set(effective_fields) & blocked_daily_fields):
+            if avoid_future:
+                if end_dt.date() > current_dt.date():
+                    raise FutureDataError(
+                        f"avoid_future_data=True时，get_price的end_date({end_dt.date()})"
+                        f"不能大于当前日期({current_dt.date()})"
+                    )
+                _check_intraday_future_data(current_dt, effective_fields, end_dt)
+            prev_day = getattr(_current_context, "previous_date", None)
+            if prev_day is None:
+                prev_day = current_dt.date() - timedelta(days=1)
+            clamped = datetime.combine(prev_day, Time(15, 0))
+            if start_date is not None:
+                try:
+                    if pd.to_datetime(start_date).date() > prev_day:
+                        return clamped, True
+                except Exception:
+                    pass
+            return clamped, False
+
+        if end_dt.date() > current_dt.date():
+            if avoid_future:
+                raise FutureDataError(
+                    f"avoid_future_data=True时，end_date({end_dt.date()})不能大于当前日期({current_dt.date()})"
+                )
+            clamped = current_dt
+            if start_date is not None:
+                try:
+                    if pd.to_datetime(start_date).date() > current_dt.date():
+                        return clamped, True
+                except Exception:
+                    pass
+            return clamped, False
+
+        return end_dt, False
+
+    # 非日频（1m/5m 等）显式未来截止：宽松截到当前回测时刻，严格抛 FutureDataError，起点晚于可见终点返空
+    if isinstance(end_dt, datetime) and end_dt > current_dt:
+        if avoid_future:
+            raise FutureDataError(
+                f"avoid_future_data=True时，end_dt({end_dt})不能大于当前时间({current_dt})"
+            )
+        clamped = current_dt
+        if start_date is not None:
+            try:
+                if pd.to_datetime(start_date) > clamped:
+                    return clamped, True
+            except Exception:
+                pass
+        return clamped, False
+
+    return end_dt, False
+
+
+def _filter_backtest_call_auction_frame(
+    frame: pd.DataFrame,
+    current_dt: datetime,
+    *,
+    before_close_exec: bool = False,
+) -> pd.DataFrame:
+    """按回测当前可见时刻过滤集合竞价表，拒绝尚未发生的当日竞价记录。
+
+    Args:
+        frame: provider 返回的集合竞价原始 DataFrame（含日期/时间列）。
+        current_dt: 当前回测时刻。
+        before_close_exec: 是否处于 15:00 收盘撮合前策略回调阶段。
+
+    Returns:
+        pd.DataFrame: 仅包含当前时刻已可见行的 DataFrame。
+    """
+    if not isinstance(frame, pd.DataFrame) or frame.empty:
+        return frame
+
+    cur_date = current_dt.date()
+    cur_time = current_dt.time()
+    cur_ts = pd.Timestamp(current_dt)
+    open_auction_ready = Time(9, 25)
+
+    time_col = None
+    for candidate in ("trade_time", "time", "datetime"):
+        if candidate in frame.columns:
+            time_col = candidate
+            break
+    has_trade_date = "trade_date" in frame.columns
+
+    keep_mask = []
+    for idx, row in frame.iterrows():
+        row_date = None
+        if has_trade_date and pd.notna(row["trade_date"]):
+            try:
+                row_date = pd.Timestamp(str(row["trade_date"])[:10]).date()
+            except Exception:
+                row_date = None
+
+        raw_ts = (
+            row[time_col]
+            if time_col is not None
+            else (idx if isinstance(frame.index, pd.DatetimeIndex) else None)
+        )
+        ts = None
+        is_date_only = False
+        if raw_ts is not None and not (isinstance(raw_ts, float) and math.isnan(raw_ts)) and not pd.isna(raw_ts):
+            raw_str = str(raw_ts).strip()
+            try:
+                parsed = pd.Timestamp(raw_ts)
+                if not pd.isna(parsed):
+                    ts = parsed
+                    if row_date is None:
+                        row_date = parsed.date()
+                    is_date_only = len(raw_str) <= 10 or (
+                        parsed.hour == 0
+                        and parsed.minute == 0
+                        and parsed.second == 0
+                        and parsed.microsecond == 0
+                        and "00:00" not in raw_str
+                    )
+            except Exception:
+                ts = None
+
+        if row_date is None:
+            # 无法判断日期时不放行当日盘前未确认行，仅在 09:25 后放行
+            keep_mask.append(cur_time >= open_auction_ready)
+            continue
+        if row_date < cur_date:
+            keep_mask.append(True)
+            continue
+        if row_date > cur_date:
+            keep_mask.append(False)
+            continue
+
+        # row_date == cur_date
+        if ts is not None and not is_date_only:
+            if before_close_exec and cur_time == Time(15, 0):
+                keep_mask.append(ts < cur_ts)
+            else:
+                keep_mask.append(ts <= cur_ts)
+        else:
+            # 纯日期标记代表当日早盘集合竞价，仅在 09:25 及之后可见
+            keep_mask.append(cur_time >= open_auction_ready)
+
+    return frame.loc[keep_mask].reset_index(drop=True)
+
+
 def get_price(
     security: Union[str, List[str]],
     start_date: Optional[Union[str, datetime]] = None,
@@ -2628,6 +2931,18 @@ def get_price(
     # 标准化频率
     frequency_map = {"daily": "1d", "minute": "1m"}
     freq = frequency_map.get(frequency, frequency)
+
+    # 权益回测策略侧防当日未完结日线与收盘前最后一根 bar 穿透（复用统一可见时点逻辑）
+    end_date, empty_after_clamp = _resolve_equity_backtest_bar_end_dt(
+        security,
+        end_date,
+        freq,
+        fields,
+        avoid_future,
+        start_date=start_date,
+    )
+    if empty_after_clamp:
+        return _build_empty_price_frame(security, fields)
 
     # 避免未来数据检查
     if avoid_future:
@@ -2736,7 +3051,7 @@ def get_price(
                 raw_df = _coerce_price_result_to_dataframe(result)
                 final = _make_compatible_dataframe(raw_df, fields)
         except Exception as e:
-            if isinstance(e, NotImplementedError):
+            if isinstance(e, NotImplementedError) or _has_strict_query_errors():
                 _raise_strict_backtest_data_error(e, security, end_date)
             _raise_if_not_implemented(e)
             log.warning(f"真实价格模式调用失败: {e}，保留复权基准日重试")
@@ -2921,8 +3236,11 @@ def _check_intraday_future_data(current_dt: datetime, fields: List[str], end_dat
                 f"current_dt={current_dt}, end_date={end_date}"
             )
 
-    # 盘中（开盘后、收盘前）
-    elif market_open <= current_time < market_close:
+    # 盘中（开盘后、收盘撮合前；含 15:00 收盘定时回调下单前）
+    elif market_open <= current_time < market_close or (
+        current_time == market_close
+        and getattr(_current_context, "_before_close_execution", False)
+    ):
         future_fields = set(fields) & {"close", "high", "low", "volume", "money", "avg", "price"}
         if future_fields:
             raise FutureDataError(
@@ -3095,6 +3413,20 @@ def get_bars(
         resolved_end = datetime.now()
     resolved_end = _ensure_not_future_dt(resolved_end, "get_bars.end_dt")
 
+    # 权益回测策略侧复用与 get_price 等效的可见时点规则（含 include_now=False/True）：
+    # 已完结历史 bar 与开盘后仅取已知 open 照常可读，盘后完整可读，不碰实盘/研究/期货。
+    unit_lower = str(unit or "").strip().lower()
+    bar_freq = "1d" if "d" in unit_lower else unit_lower
+    resolved_end, empty_after_clamp = _resolve_equity_backtest_bar_end_dt(
+        security,
+        resolved_end,
+        bar_freq,
+        list(fields) if isinstance(fields, tuple) else fields,
+        _should_avoid_future(),
+    )
+    if empty_after_clamp:
+        return pd.DataFrame() if df else []
+
     if fq_ref_date == 1:
         fq_ref_date = _current_context.current_dt.date() if _current_context else Date.today()
     elif isinstance(fq_ref_date, datetime):
@@ -3157,6 +3489,26 @@ def get_ticks(
     if resolved_start is None and count is None:
         count = 1
 
+    # 权益回测策略侧（含 tick 回放与非 tick 回放；_is_equity_strategy_backtest_context 已排除内部预取/研究/实盘/期货）：
+    # 非 tick 回放保留 15:00 收盘撮合前更早边界；宽松模式将显式未来 end_dt 截断到当前回测时钟，
+    # 起点晚于可见终点直接返空（严格模式已由 _ensure_not_future_dt 抛 FutureDataError）。
+    if _is_equity_strategy_backtest_context(security):
+        current_dt = _current_context.current_dt
+        if (
+            not _is_tick_replay_backtest()
+            and getattr(_current_context, "_before_close_execution", False)
+            and resolved_end >= current_dt
+        ):
+            if _should_avoid_future():
+                raise FutureDataError(
+                    f"avoid_future_data=True时，收盘撮合前不能读取当日收盘时刻tick({resolved_end})"
+                )
+            resolved_end = current_dt - timedelta(microseconds=1)
+        elif resolved_end > current_dt:
+            resolved_end = current_dt
+        if resolved_start is not None and resolved_start > resolved_end:
+            return pd.DataFrame() if df else []
+
     try:
         return _get_default_provider().get_ticks(
             security=security,
@@ -3214,6 +3566,19 @@ def get_current_tick(
     if _is_tick_replay_backtest():
         # tick 回放中快照只能来自回放缓冲，禁止用分钟线合成
         return pd.DataFrame() if df else None
+
+    # 权益回测策略侧（非 tick 回放）：保留 15:00 收盘撮合前更早边界；
+    # 一般时刻宽松模式也将显式未来 dt 截断到当前回测时刻（严格模式已在上方抛 FutureDataError）。
+    if _is_equity_strategy_backtest_context(security):
+        current_dt = _current_context.current_dt
+        if getattr(_current_context, "_before_close_execution", False) and target_dt >= current_dt:
+            if _should_avoid_future():
+                raise FutureDataError(
+                    f"avoid_future_data=True时，收盘撮合前不能读取当日收盘时刻tick({target_dt})"
+                )
+            target_dt = current_dt - timedelta(microseconds=1)
+        elif target_dt > current_dt:
+            target_dt = current_dt
 
     use_price_proxy = bool(
         _current_context
@@ -4096,13 +4461,50 @@ def get_call_auction(
     if resolved_start is not None:
         resolved_start = _ensure_not_future_date(resolved_start, "get_call_auction.start_date")
         resolved_start = _clamp_backtest_date(resolved_start)
+    is_equity_bt = _is_equity_strategy_backtest_context(security)
+    cur_dt = _current_context.current_dt if is_equity_bt else None
+    need_time_filter = bool(
+        is_equity_bt
+        and cur_dt is not None
+        and (resolved_end is None or resolved_end >= cur_dt.date())
+    )
+    # 回测涉及当日时，若调用方通过 fields 省略了日期/时间列，先拉全列按可见时点过滤后再裁剪 fields，防止绕过
+    req_fields_list = list(fields) if fields is not None else None
+    query_fields = req_fields_list
+    if need_time_filter and req_fields_list is not None:
+        has_time_col = any(c in req_fields_list for c in ("trade_time", "time", "datetime"))
+        has_date_col = "trade_date" in req_fields_list
+        if not (has_time_col and has_date_col):
+            query_fields = None
     try:
-        return _get_default_provider().get_call_auction(
+        frame = _get_default_provider().get_call_auction(
             security=security,
             start_date=resolved_start,
             end_date=resolved_end,
-            fields=fields,
+            fields=query_fields,
         )
+        if need_time_filter and isinstance(frame, pd.DataFrame):
+            before_close_exec = bool(getattr(_current_context, "_before_close_execution", False))
+            frame = _filter_backtest_call_auction_frame(
+                frame,
+                cur_dt,
+                before_close_exec=before_close_exec,
+            )
+            if req_fields_list is not None and query_fields is None:
+                if frame.empty:
+                    frame = pd.DataFrame(columns=req_fields_list)
+                else:
+                    missing = [c for c in req_fields_list if c not in frame.columns]
+                    if missing:
+                        # 保留底层严格字段缺失语义，不悄悄吞掉非法字段名
+                        _get_default_provider().get_call_auction(
+                            security=security,
+                            start_date=resolved_start,
+                            end_date=resolved_end,
+                            fields=req_fields_list,
+                        )
+                    frame = frame[req_fields_list].copy()
+        return frame
     except Exception as exc:
         _raise_if_not_implemented(exc)
         log.error(f"获取集合竞价数据失败: {exc}")

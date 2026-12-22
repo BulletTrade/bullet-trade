@@ -79,15 +79,17 @@ def jq_market(market, monkeypatch):
     reset_settings()
 
 
-@pytest.mark.parametrize("ratio,filled", [(0.00001, 3775), (0.0001, 37755), (1, 500000)])
+@pytest.mark.parametrize("ratio,filled", [(0.00001, 26), (0.0001, 263), (1, 500000)])
 def test_immediate_uses_daily_volume_per_order(jq_market, ratio, filled):
-    """输入平台比例样本，验证同分钟两笔即时单各自日量上限与非整百成交；无返回。"""
+    """输入平台比例样本，验证同分钟两笔即时单各自按当前已完成分钟量独立限量且不读全天量。"""
     engine, _, data = jq_market
     set_option("order_volume_ratio", ratio)
+    # 反事实：极大全天量不得影响 09:40 当分钟即时单成交量
+    data.daily_volume = 999_999_999
     tickets = [order(CODE, 500000), order(CODE, 500000)]
     advance(engine, 9, 40)
     assert [ticket.filled for ticket in tickets] == [filled, filled]
-    assert data.daily_calls == 1
+    assert data.daily_calls == 0
     assert sum(t.amount for t in engine.trades) == 2 * filled
 
 
@@ -97,23 +99,25 @@ def test_default_ratio_is_one(jq_market):
 
 
 @pytest.mark.parametrize(
-    "price,requested,daily_volume",
-    [(2.304, 200000000, 135532268), (1.18, 556600, 466800)],
+    "price,requested,bar_volume",
+    [(2.304, 200000000, 1355322), (1.18, 556600, 466800)],
 )
 def test_default_ratio_caps_oversized_order_at_raw_daily_volume(
-    jq_market, price, requested, daily_volume
+    jq_market, price, requested, bar_volume
 ):
-    """输入聚宽默认上限样本及历史回归样本，验证按原始全天量截断并撤销余量。"""
+    """输入超额市价单与当分钟原始量，验证按当前已完成分钟量截断并撤销余量且不读全天量。"""
     engine, quote, data = jq_market
     data.price = quote.last_price = price
     data.high = data.low = price
-    data.daily_volume = daily_volume
+    data.volume = bar_volume
+    data.daily_volume = 999_999_999
     ticket = order(CODE, requested)
     advance(engine, 9, 40)
-    assert ticket.amount == requested and ticket.filled == daily_volume
+    assert ticket.amount == requested and ticket.filled == bar_volume
     assert ticket.status == OrderStatus.canceled
-    assert ticket.extra["cancel_reason"] == "insufficient_daily_volume"
-    assert len(engine.trades) == 1 and engine.trades[0].amount == daily_volume
+    assert ticket.extra["cancel_reason"] == "insufficient_bar_volume"
+    assert data.daily_calls == 0
+    assert len(engine.trades) == 1 and engine.trades[0].amount == bar_volume
 
 
 @pytest.mark.parametrize(
@@ -164,24 +168,28 @@ def test_new_limit_cannot_use_pre_order_low_and_equal_low_does_not_cross(jq_mark
 
 
 def test_marketable_limit_gets_daily_cap_then_waits_for_next_bar(jq_market):
-    """输入可立即成交的限价单，验证先按日量部分成交，再以原限价按分钟量成交。"""
+    """输入可立即成交限价单，验证先按当前已完成分钟量部分成交、同分钟不重复吃量，再以原限价按次分钟量成交。"""
     engine, _, data = jq_market
     set_option("order_volume_ratio", 0.00001)
     ticket = order(CODE, 20000, style=LimitOrderStyle(8.5))
     advance(engine, 9, 40)
-    assert ticket.filled == 3775
+    assert ticket.filled == 26
     assert engine.trades[-1].price == 8.485
+    assert data.daily_calls == 0
+    # 同一根 bar 再次推进不得重复吃量
     advance(engine, 9, 40)
-    assert ticket.filled == 3775
+    assert ticket.filled == 26
     data.price, data.volume = 8.488, 2611700
     advance(engine, 9, 41)
-    assert ticket.filled == 3801
+    assert ticket.filled == 52
     assert engine.trades[-1].price == 8.5
+    assert cancel_order(ticket)
+    assert engine.context.portfolio.locked_cash == pytest.approx(0, abs=1e-6)
 
 
 def test_marketable_limit_full_day_matches_platform(jq_market, monkeypatch):
-    """输入聚宽全天真实价量及57笔成交，逐笔核对时刻、量价和日终余单释放；无网络。"""
-    engine, quote, _ = jq_market
+    """输入冻结全天真实分钟样本，验证首笔按当分钟量无未来函数成交、后续56笔与原样本逐笔一致且日终释资守恒。"""
+    engine, quote, data = jq_market
     gold_code = "518880.XSHG"
     quote.security = gold_code
     fixtures = Path(__file__).parents[1] / "fixtures"
@@ -207,21 +215,39 @@ def test_marketable_limit_full_day_matches_platform(jq_market, monkeypatch):
         quote.last_price = float(row["close"])
         engine._process_orders(engine.context.current_dt)
     actual = [dict(time=str(t.time), amount=t.amount, price=t.price) for t in engine.trades]
-    assert actual == sample["fills"]
-    assert ticket.filled == sample["total_filled"] == 4863
+    first_bar_cap = int(float(frame.loc["2026-09-29 09:40", "volume"]) * 0.00001)
+    expected_first = {
+        "time": "2026-09-29 09:40:00",
+        "amount": first_bar_cap,
+        "price": float(frame.loc["2026-09-29 09:40", "close"]),
+    }
+    assert actual[0] == expected_first
+    assert actual[1:] == sample["fills"][1:]
+    assert ticket.filled == first_bar_cap + sum(item["amount"] for item in sample["fills"][1:])
+    assert data.daily_calls == 0
     assert engine._equity_limit_book.expire() == 1
     assert ticket.status == OrderStatus.canceled
     assert engine.context.portfolio.locked_cash == pytest.approx(0, abs=1e-6)
 
 
-@pytest.mark.parametrize("earlier_volume,expected", [(0, 0), (100, 100)])
-def test_zero_minute_is_not_automatically_halt(jq_market, earlier_volume, expected):
-    """输入零量分钟及此前可见成交，区分早盘始终零量保护与普通零量分钟；无返回。"""
+@pytest.mark.parametrize("earlier_volume", [0, 100])
+def test_zero_minute_is_not_automatically_halt(jq_market, earlier_volume):
+    """输入零量分钟及此前可见成交，验证零量 bar 绝不借全天量成交；限价挂单在有量恢复后可成交。"""
     engine, _, data = jq_market
     data.volume, data.previous_volume = 0, earlier_volume
-    ticket = order(CODE, 100)
+    market_ticket = order(CODE, 100)
+    limit_ticket = order(CODE, 100, style=LimitOrderStyle(8.50))
     advance(engine, 9, 40)
-    assert ticket.filled == expected
+    assert market_ticket.filled == 0
+    assert market_ticket.status == OrderStatus.canceled
+    assert market_ticket.extra["cancel_reason"] == "missing_or_zero_volume_minute"
+    assert limit_ticket.filled == 0 and limit_ticket.status == OrderStatus.open
+    assert data.daily_calls == 0
+    # 下一分钟恢复正量且低点穿价后，原限价挂单正常成交并释资
+    data.volume, data.low = 10000, 8.48
+    advance(engine, 9, 41)
+    assert limit_ticket.filled == 100 and limit_ticket.status == OrderStatus.filled
+    assert engine.context.portfolio.locked_cash == pytest.approx(0, abs=1e-6)
 
 
 @pytest.mark.parametrize("paused_field", ["quote", "minute"])
@@ -239,12 +265,16 @@ def test_explicit_pause_overrides_positive_volume(jq_market, paused_field):
 
 @pytest.mark.parametrize("lag", [-1, 1])
 def test_daily_volume_must_belong_to_matching_day(jq_market, lag):
-    """输入前日或后日返回行，验证引擎不会借用错误日期的成交量；无返回。"""
+    """输入偏移时间戳的分钟行与日量行，验证撮合严格要求当刻 bar 匹配且不借错位行。"""
     engine, _, data = jq_market
-    data.daily_lag = lag
+    data.lag = lag
     ticket = order(CODE, 100)
     advance(engine, 9, 40)
     assert ticket.filled == 0
+    assert data.daily_calls == 0
+    # 兼容验证 daily_volume 辅助函数自身仍拒绝错位日期
+    data.daily_lag = lag
+    assert engine._equity_limit_book.daily_volume(CODE, engine.context.current_dt) is None
 
 
 def test_sell_pending_uses_high_and_original_limit(jq_market):
@@ -297,19 +327,19 @@ def test_engine_daily_volume_does_not_disable_strategy_future_guard(jq_market):
 
 
 def test_daily_volume_failure_invalidates_strict_run(jq_market, monkeypatch):
-    """输入严格回测及日量读取故障，验证失效状态保留、无交易且不能继续撮合。"""
+    """输入严格回测及分钟 bar 读取故障，验证失效状态保留、无交易且不能继续撮合。"""
     from bullet_trade.core.exceptions import BacktestDataError
 
     engine, _, _ = jq_market
     engine.strict_data = True
 
-    def fail(**kwargs):
-        """输入日量请求即抛模拟连接异常，无返回，不连接外部。"""
-        raise ConnectionError("frozen daily volume failure")
+    def fail_minute(**kwargs):
+        """输入分钟请求即置位严格数据错误并抛出 BacktestDataError，不连接外部。"""
+        err = BacktestDataError("frozen minute bar failure")
+        engine.context._backtest_data_error = err
+        raise err
 
-    monkeypatch.setattr(
-        "bullet_trade.core.engine.get_data_provider", lambda: SimpleNamespace(get_price=fail)
-    )
+    monkeypatch.setattr("bullet_trade.core.engine.api_get_price", fail_minute)
     order(CODE, 100)
     with pytest.raises(BacktestDataError):
         advance(engine, 9, 40)

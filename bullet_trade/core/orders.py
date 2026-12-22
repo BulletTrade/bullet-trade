@@ -29,12 +29,54 @@ from .models import Order, OrderStatus, OrderStyle
 from .runtime import get_current_engine, process_orders_now
 from .settings import get_settings
 
-# 全局订单队列
+# 全局订单队列（默认及实盘路径使用；回测单次运行通过 ContextVar 作用域隔离）
 _order_queue: List[Order] = []
 _order_queue_lock = threading.RLock()
+_scoped_order_queue: contextvars.ContextVar[Optional[List[Order]]] = contextvars.ContextVar(
+    "bullet_trade_scoped_order_queue", default=None
+)
 _current_order_batch: contextvars.ContextVar[
     Optional["_OrderBatchContext"]
 ] = contextvars.ContextVar("bullet_trade_order_batch", default=None)
+
+
+def _active_order_queue() -> List[Order]:
+    """返回当前执行上下文生效的待处理订单队列。
+
+    Args:
+        无。
+
+    Returns:
+        List[Order]: 若处于回测队列作用域则返回该运行独占列表，否则回退模块级默认队列。
+    """
+    scoped = _scoped_order_queue.get()
+    return scoped if scoped is not None else _order_queue
+
+
+@contextmanager
+def _order_queue_scope() -> Iterator[List[Order]]:
+    """为单次回测运行绑定独立订单队列作用域，退出时仅清理本运行局部列表。
+
+    Args:
+        无。
+
+    Returns:
+        Iterator[List[Order]]: 本次运行独占的待处理订单列表。
+
+    Side Effects:
+        临时切换当前 ContextVar 队列，退出（含异常）时恢复外层上下文并清空局部列表，
+        绝不清空或修改模块级默认队列及外层/实盘队列。
+    """
+    local_queue: List[Order] = []
+    token = _scoped_order_queue.set(local_queue)
+    try:
+        yield local_queue
+    finally:
+        try:
+            _scoped_order_queue.reset(token)
+        finally:
+            with _order_queue_lock:
+                local_queue.clear()
 
 
 @dataclass
@@ -101,7 +143,7 @@ def _enqueue_order(order_obj: Order) -> bool:
             _mark_order_rejected(order_obj, str(rejection_reason))
             return False
 
-        _order_queue.append(order_obj)
+        _active_order_queue().append(order_obj)
         return True
 
 
@@ -165,15 +207,16 @@ def _reject_order_batch(
         batch.rejection_reason = reason
         setattr(engine, "_schedule_batch_failed_reason", reason)
 
+        queue = _active_order_queue()
         retained_orders: List[Order] = []
         rejected_count = 0
-        for queued_order in _order_queue:
+        for queued_order in queue:
             if getattr(queued_order, "_schedule_batch_token", None) != batch.token:
                 retained_orders.append(queued_order)
                 continue
             _mark_order_rejected(queued_order, reason)
             rejected_count += 1
-        _order_queue[:] = retained_orders
+        queue[:] = retained_orders
         return rejected_count
 
 
@@ -188,8 +231,9 @@ def _drain_order_queue() -> List[Order]:
         同一队列对象中。
     """
     with _order_queue_lock:
-        drained = list(_order_queue)
-        _order_queue.clear()
+        queue = _active_order_queue()
+        drained = list(queue)
+        queue.clear()
         return drained
 
 
@@ -661,9 +705,10 @@ def cancel_order(order_or_id: Union[Order, str]) -> bool:
         if callable(cancel_pending):
             removed = cancel_pending(target_id)
     with _order_queue_lock:
-        for idx, queued in list(enumerate(_order_queue)):
+        queue = _active_order_queue()
+        for idx, queued in list(enumerate(queue)):
             if queued.order_id == target_id:
-                _order_queue.pop(idx)
+                queue.pop(idx)
                 log.info(f"本地队列撤单成功: {target_id}")
                 try:
                     queued.status = OrderStatus.canceled
@@ -727,13 +772,14 @@ def cancel_all_orders() -> int:
     if not getattr(engine, "is_live", False) and callable(cancel_pending):
         pending_count = cancel_pending()
     with _order_queue_lock:
-        count = len(_order_queue)
-        for queued in _order_queue:
+        queue = _active_order_queue()
+        count = len(queue)
+        for queued in queue:
             try:
                 queued.status = OrderStatus.canceled
             except Exception:
                 pass
-        _order_queue.clear()
+        queue.clear()
     if count:
         log.info(f"已清空本地订单队列，共 {count} 笔")
     return count + pending_count
@@ -994,20 +1040,20 @@ def get_order_queue() -> List[Order]:
         改写全局订单队列。
     """
     with _order_queue_lock:
-        return list(_order_queue)
+        return list(_active_order_queue())
 
 
 def clear_order_queue() -> None:
-    """原子清空订单队列。
+    """原子清空当前生效的订单队列。
 
     Returns:
         None。
 
     Side Effects:
-        在队列锁保护下原地清空全局订单队列，并保留列表对象身份。
+        在队列锁保护下原地清空当前作用域（或默认全局）订单队列，并保留列表对象身份。
     """
     with _order_queue_lock:
-        _order_queue.clear()
+        _active_order_queue().clear()
 
 
 __all__ = [

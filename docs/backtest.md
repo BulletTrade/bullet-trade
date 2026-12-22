@@ -143,6 +143,46 @@ set_option('use_real_price', True)
 
 ## 策略示例
 
+### 1. 仅日线可用：开盘执行 / 可预定收盘执行 / 盘后算信号次日执行
+
+仅有日线数据（无分钟/竞价/Tick）时，`--frequency day` 可直接运行，无需额外开关。策略通过现有调度自主决定在开盘还是收盘执行，避免用今日收盘信号回填今日成交：
+
+```python
+from jqdata import *
+
+def initialize(context):
+    set_benchmark('000300.XSHG')
+    set_option('use_real_price', True)
+    set_option('avoid_future_data', True)
+    g.stock = '000001.XSHE'
+    g.next_day_target = 0
+    # ① 开盘执行（使用昨日及更早信号，或盘后算好的次日目标）
+    run_daily(trade_at_open, time='open')
+    # ② 可预定的收盘执行（仅使用盘前/开盘已知信号，在 15:00 按收盘价成交）
+    run_daily(trade_at_close, time='close')
+
+def trade_at_open(context):
+    if g.next_day_target > 0:
+        order(g.stock, g.next_day_target)
+        g.next_day_target = 0
+
+def trade_at_close(context):
+    # 此处为收盘撮合前：不读取今日收盘价，仅基于昨日或盘前已确定目标下单
+    df_prev = get_price(g.stock, end_date=context.previous_date, count=5, frequency='daily', fields=['close'])
+    if not df_prev.empty and df_prev['close'].iloc[-1] > df_prev['close'].mean():
+        order_target_value(g.stock, 10000)
+
+def after_trading_end(context):
+    # ③ 收盘后可完整读取当日收盘价算信号存入 g，于下一交易日开盘/收盘显式下单
+    df_today = get_price(g.stock, end_date=context.current_dt, count=1, frequency='daily', fields=['close'])
+    if not df_today.empty and df_today['close'].iloc[-1] > 10.5:
+        g.next_day_target = 500
+```
+
+> 显式在盘中时间点（如 `time='10:00'`、`time='14:50'`）查询行情或下单需要对应分钟/5m 数据；仅有日线数据时会明确报错（`strict_data=True`）或取消委托，不会用当日收盘价伪造盘中成交。
+
+### 2. 分钟线盘中策略示例
+
 ```python
 from jqdata import *
 

@@ -39,6 +39,7 @@ def make_engine(monkeypatch):
 
 
 def test_callbacks_observe_only_prices_available_at_each_time(make_engine, monkeypatch):
+    """验证各回调仅见当下可见价：15:00 可交易收盘回调不泄露收盘终值，盘后才按收盘价重估。"""
     engine = make_engine()
     seen = {}
     requests = []
@@ -53,17 +54,28 @@ def test_callbacks_observe_only_prices_available_at_each_time(make_engine, monke
     def observe(context):
         seen[context.current_dt.time()] = context.portfolio.total_value
 
+    def observe_after(context):
+        seen["after_close"] = context.portfolio.total_value
+
     monkeypatch.setattr("bullet_trade.core.engine.api_get_price", price)
     run_daily(observe, "09:00")
     run_daily(observe, "14:50")
     run_daily(observe, "15:00")
     engine.handle_data_func = lambda context, data: observe(context)
+    engine.after_trading_end_func = observe_after
     engine._run_trading_day(DAY, PERIODS)
 
-    assert seen == {time(9): 2000, time(9, 30): 2050, time(14, 50): 2100, time(15): 2200}
+    assert seen == {
+        time(9): 2000,
+        time(9, 30): 2050,
+        time(14, 50): 2100,
+        time(15): 2050,
+        "after_close": 2200,
+    }
     assert [(r["end_date"].time(), r["frequency"], r["fields"]) for r in requests] == [
         (time(9, 30), "daily", ["open"]),
         (time(14, 50), "minute", ["close"]),
+        (time(9, 30), "daily", ["open"]),
         (time(15), "daily", ["close"]),
     ]
     assert all(r["fq"] == "none" for r in requests)

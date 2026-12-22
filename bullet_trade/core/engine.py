@@ -65,7 +65,13 @@ from .models import (
     SubPortfolio,
     Trade,
 )
-from .orders import LimitOrderStyle, MarketOrderStyle, clear_order_queue, get_order_queue
+from .orders import (
+    LimitOrderStyle,
+    MarketOrderStyle,
+    _order_queue_scope,
+    clear_order_queue,
+    get_order_queue,
+)
 from .equity_matching import EquityLimitBook
 from .orderbook_matching import (
     ChinaHistoricalFeeModel,
@@ -781,22 +787,28 @@ class BacktestEngine:
             provider_name=provider_name,
         )
         token = set_current_backtest_data_session(data_session)
-        try:
-            results = self._run_impl(
-                start_date=None,
-                end_date=None,
-                capital_base=None,
-                frequency=None,
-                benchmark=benchmark,
-            )
-            if data_session.config.enabled:
-                results["backtest_data_session"] = data_session.to_manifest()
-            return results
-        finally:
+        prev_engine = get_current_engine()
+        with _order_queue_scope():
             try:
-                data_session.close()
+                results = self._run_impl(
+                    start_date=None,
+                    end_date=None,
+                    capital_base=None,
+                    frequency=None,
+                    benchmark=benchmark,
+                )
+                if data_session.config.enabled:
+                    results["backtest_data_session"] = data_session.to_manifest()
+                return results
             finally:
-                reset_current_backtest_data_session(token)
+                try:
+                    if get_current_engine() is self:
+                        set_current_engine(prev_engine)
+                finally:
+                    try:
+                        data_session.close()
+                    finally:
+                        reset_current_backtest_data_session(token)
 
     def _run_impl(
         self,
@@ -1016,6 +1028,8 @@ class BacktestEngine:
 
         # 获取回测第一天的前一个交易日（用于初始化 previous_date）
         first_day_previous_date = None
+        first_day_previous_date_error: Optional[Exception] = None
+        self._previous_date_lookup_error: Optional[Exception] = None
         if trade_days:
             try:
                 # 获取第一个交易日之前的1个交易日（直接使用Provider）
@@ -1027,6 +1041,7 @@ class BacktestEngine:
                     first_day_previous_date = pd.to_datetime(before_first_day[0]).date()
                     log.info(f"回测第一天的前一交易日: {first_day_previous_date}")
             except Exception as e:
+                first_day_previous_date_error = e
                 log.warning(f"获取回测第一天的前一交易日失败: {e}")
 
         # 获取基准数据
@@ -1041,12 +1056,14 @@ class BacktestEngine:
             # 更新前一个时间点
             self.context.previous_dt = self.context.current_dt if i > 0 else None
 
-            # 更新前一个交易日（date 类型）
+            # 更新前一个交易日（date 类型）及首日前日历查询故障标记
             if i > 0:
                 self.context.previous_date = trade_days[i - 1].date()
+                self._previous_date_lookup_error = None
             else:
-                # 第一天使用回测开始前的交易日
+                # 第一天使用回测开始前的交易日；保留其日历查询异常供纯日线开盘前日量校验区分
                 self.context.previous_date = first_day_previous_date
+                self._previous_date_lookup_error = first_day_previous_date_error
 
             # 更新当前时间
             self.context.current_dt = trade_day
@@ -1500,10 +1517,31 @@ class BacktestEngine:
             return
 
         for current_dt in timeline:
-            if current_dt not in scheduled_points and not self._equity_limit_book.pending:
+            if (
+                current_dt not in scheduled_points
+                and not self._equity_limit_book.has_intraday_minute_pending()
+            ):
                 continue
             self._execute_time_point(current_dt, state=state, **anchors)
+        self._cancel_unprocessed_after_close_orders()
         self._update_current_time_release_proceeds(None, force_all=True)
+
+    def _cancel_unprocessed_after_close_orders(self) -> None:
+        """日终清理盘后未进入撮合的残余委托，防止回填今日成交或隐式跨日执行。"""
+        leftover = list(get_order_queue() or [])
+        if not leftover:
+            return
+        for queued_order in leftover:
+            if getattr(queued_order, "status", None) in (
+                OrderStatus.open,
+                OrderStatus.filling,
+                OrderStatus.held,
+            ):
+                queued_order.status = OrderStatus.canceled
+                if not isinstance(getattr(queued_order, "extra", None), dict):
+                    queued_order.extra = {}
+                queued_order.extra["cancel_reason"] = "after_close_not_executable"
+        clear_order_queue()
 
     def _execute_time_point(
         self,
@@ -1568,8 +1606,30 @@ class BacktestEngine:
                 or (current_dt == close_dt and self.after_trading_end_func)
             )
         )
+        is_close_pre_exec = bool(current_dt == close_dt and tick_snapshot is None and tasks)
+        is_daily_intraday_open_pending_window = bool(
+            self._is_daily_backtest_frequency(self.frequency)
+            and tick_snapshot is None
+            and Time(9, 31) <= current_dt.time() < Time(15, 0)
+            and self._equity_limit_book.has_daily_open_pending()
+        )
         if has_callback and current_dt >= open_dt and not self.is_tick_backtest():
-            self._mark_non_futures_intraday(current_dt)
+            if current_dt == close_dt and tick_snapshot is None:
+                # 15:00 收盘撮合前（run_daily(..., time="close")）严禁用当日收盘价或最后一分钟重估持仓，
+                # 防止策略通过 position.price / total_value 偷看今日收盘并回填今日成交；
+                # 仅盘后（after_trading_end）在撮合完成后按当日收盘终值重估。
+                if is_close_pre_exec:
+                    if self._is_daily_backtest_frequency(self.frequency):
+                        self._mark_non_futures_intraday(open_dt)
+                    else:
+                        step_min = 5 if self.is_5m_backtest() else 1
+                        self._mark_non_futures_intraday(current_dt - timedelta(minutes=step_min))
+            elif is_daily_intraday_open_pending_window:
+                # 纯日线存在开盘限价挂单时，盘中回调前不强读分钟估值，允许仅撤单回调顺利释放冻结；
+                # 若回调内主动查分钟行情或盘中下单，仍由数据/撮合层严格报缺数。
+                pass
+            else:
+                self._mark_non_futures_intraday(current_dt)
         if tasks or tick_snapshot is not None:
             # 策略读取权益之前，先反映当前已发布的行情。
             try:
@@ -1577,9 +1637,14 @@ class BacktestEngine:
             except Exception as exc:
                 log.warning(f"期货盘中重估失败: {exc}")
             self._raise_if_backtest_data_error()
-        if (tick_snapshot is None and self._equity_limit_book.pending
-                and self._is_trading_time(current_dt, market_periods)):
-            # 已挂单先按刚结束的分钟撮合，策略回调应看到本分钟成交后的持仓。
+        if (
+            tick_snapshot is None
+            and not is_close_pre_exec
+            and self._equity_limit_book.has_intraday_minute_pending()
+            and self._is_trading_time(current_dt, market_periods)
+        ):
+            # 已挂单先按刚结束的分钟撮合，策略回调应看到本分钟成交后的持仓；
+            # 15:00 收盘调度决策前除外，避免原有挂单的 15:00 撮合结果先于同一收盘调度暴露。
             self._process_orders(current_dt)
         if self.is_tick_backtest() and get_settings().options.get("tick_call_auction_queue"):
             if self._call_auction_orders and current_dt.time() >= Time(9, 25, 0):
@@ -1595,18 +1660,34 @@ class BacktestEngine:
         if tick_snapshot is not None and self._delayed_tick_orders:
             # 先处理已到期的延迟 tick 订单，确保策略回调看到最新持仓
             self._flush_due_tick_orders(current_dt)
-        for task in tasks:
-            try:
-                log.debug(f"执行定时任务: {task.func.__name__}")
-                task.func(self.context)
-            except (TickDataMissingError, BacktestDataError):
-                raise
-            except Exception as e:
-                log.error(f"定时任务执行失败 {task.func.__name__}: {e}")
-                import traceback
+        is_after_close_tasks = bool(
+            not self.is_tick_backtest()
+            and tick_snapshot is None
+            and current_dt > close_dt
+            and tasks
+        )
+        if is_close_pre_exec:
+            self.context._before_close_execution = True
+        if is_after_close_tasks:
+            self.context._after_close_schedule = True
+        try:
+            for task in tasks:
+                try:
+                    log.debug(f"执行定时任务: {task.func.__name__}")
+                    task.func(self.context)
+                except (TickDataMissingError, BacktestDataError):
+                    raise
+                except Exception as e:
+                    log.error(f"定时任务执行失败 {task.func.__name__}: {e}")
+                    import traceback
 
-                log.error(traceback.format_exc())
-            self._raise_if_backtest_data_error()
+                    log.error(traceback.format_exc())
+                self._raise_if_backtest_data_error()
+        finally:
+            if is_close_pre_exec:
+                self.context._before_close_execution = False
+            if is_after_close_tasks:
+                self.context._after_close_schedule = False
 
         if current_dt == pre_open_dt and tick_snapshot is None and self.before_trading_start_func:
             try:
@@ -1670,6 +1751,11 @@ class BacktestEngine:
             self._expire_delayed_tick_orders()
 
         if current_dt == close_dt and tick_snapshot is None and self.after_trading_end_func:
+            # 当日撮合与过期释放全部完成后，按当日终值重估持仓供盘后回调计算次日信号；
+            # 盘后回调期间禁止任何即时撮合回填今日收盘成交。
+            if not self.is_tick_backtest():
+                self._mark_non_futures_intraday(close_dt)
+            self.context._after_trading_end = True
             try:
                 self.after_trading_end_func(self.context)
             except (TickDataMissingError, BacktestDataError):
@@ -1679,6 +1765,8 @@ class BacktestEngine:
                 import traceback
 
                 log.error(traceback.format_exc())
+            finally:
+                self.context._after_trading_end = False
             self._raise_if_backtest_data_error()
 
     def _raise_if_backtest_data_error(self) -> None:
@@ -2319,6 +2407,26 @@ class BacktestEngine:
             _enqueue_order(queued_order)
         self._process_orders(current_dt)
 
+    def _has_same_timestamp_pending_tick_for_closeable_positions(self, current_dt: datetime) -> bool:
+        """检查任一可卖现金持仓标的在当前精确时刻是否尚有未消费的同时间戳 tick。
+
+        Args:
+            current_dt: 当前回放时刻。
+
+        Returns:
+            bool: 若存在可卖现金持仓标的下帧时间恰好等于 current_dt 则返回 True，否则 False。
+        """
+        if not self.is_tick_backtest():
+            return False
+        portfolio = self.context.portfolio
+        for code, pos in portfolio.positions.items():
+            if is_futures_security(code) or int(getattr(pos, "closeable_amount", 0) or 0) <= 0:
+                continue
+            stream = self._tick_streams.get(code)
+            if stream is not None and stream.next_dt == current_dt:
+                return True
+        return False
+
     def _maybe_trigger_t0_force_close(self, current_dt: datetime, state: _DayRunState) -> None:
         """在配置的午盘或尾盘截止时刻触发 T+0 日内强制清仓。
 
@@ -2330,11 +2438,19 @@ class BacktestEngine:
         if am_cutoff is None and pm_cutoff is None:
             return
         now_t = current_dt.time()
-        if am_cutoff is not None and not state.am_force_closed and am_cutoff <= now_t <= Time(11, 30, 59):
+        in_am_window = am_cutoff is not None and not state.am_force_closed and am_cutoff <= now_t <= Time(11, 30, 59)
+        in_pm_window = pm_cutoff is not None and not state.pm_force_closed and pm_cutoff <= now_t <= Time(15, 0, 59)
+        if not (in_am_window or in_pm_window):
+            return
+        # 若可卖持仓标的在当前同一时间戳尚有未消费 tick（含调度点或同刻另一标的先到达），
+        # 先让该持仓标的同戳盘口入场后再执行强平，避免用旧盘口抢跑成交。
+        if self._has_same_timestamp_pending_tick_for_closeable_positions(current_dt):
+            return
+        if in_am_window:
             self._force_close_t0_positions(current_dt, "t0_intraday_am_cutoff")
             if not self._has_closeable_cash_positions():
                 state.am_force_closed = True
-        if pm_cutoff is not None and not state.pm_force_closed and pm_cutoff <= now_t <= Time(15, 0, 59):
+        if in_pm_window:
             self._force_close_t0_positions(current_dt, "t0_intraday_pm_cutoff")
             if not self._has_closeable_cash_positions():
                 state.pm_force_closed = True
@@ -3372,62 +3488,69 @@ class BacktestEngine:
         try:
             t = current_dt.time() if isinstance(current_dt, datetime) else None
             if t and (Time(9, 25) <= t < Time(9, 31)):
-                # # 优先尝试 09:30 分钟价（若存在），否则回退到日开
-                # try:
-                #     dfm = api_get_price(
-                #         security=security,
-                #         end_date=current_dt,
-                #         frequency='minute',
-                #         fields=['close'],
-                #         count=1,
-                #         fq=fq_mode
-                #     )
-                #     if not dfm.empty:
-                #         rowm = dfm.iloc[-1]
-                #         if isinstance(dfm.index, pd.DatetimeIndex):
-                #             last_ts = dfm.index[-1]
-                #             # 若最后一行时间早于当前时间，仍可作为近似基准
-                #             if last_ts <= pd.Timestamp(current_dt):
-                #                 val = float(rowm.get('close') or 0.0)
-                #                 if val > 0:
-                #                     return val
-                # except Exception:
-                #     pass
-                dfp = api_get_price(
-                    security=security,
-                    end_date=current_dt,
-                    frequency="daily",
-                    fields=["open"],
-                    count=1,
-                    fq=fq_mode,
-                )
+                with internal_replay_prefetch():
+                    dfp = api_get_price(
+                        security=security,
+                        end_date=current_dt,
+                        frequency="daily",
+                        fields=["open"],
+                        count=1,
+                        fq=fq_mode,
+                    )
                 if not dfp.empty:
                     self._assert_price_row_visible(dfp, security, current_dt, daily=True)
                     rowp = dfp.iloc[-1]
                     return self._positive_price_or_none(rowp.get("open"))
             elif t and (Time(9, 31) <= t < Time(15, 0)):
                 bar_freq = "5m" if self.is_5m_backtest() else "minute"
-                dfp = api_get_price(
-                    security=security,
-                    end_date=current_dt,
-                    frequency=bar_freq,
-                    fields=["close"],
-                    count=1,
-                    fq=fq_mode,
-                )
+                with internal_replay_prefetch():
+                    dfp = api_get_price(
+                        security=security,
+                        end_date=current_dt,
+                        frequency=bar_freq,
+                        fields=["close"],
+                        count=1,
+                        fq=fq_mode,
+                    )
                 if not dfp.empty:
                     self._assert_price_row_visible(dfp, security, current_dt, daily=False)
                     rowp = dfp.iloc[-1]
                     return self._positive_price_or_none(rowp.get("close"))
-            else:
-                dfp = api_get_price(
-                    security=security,
-                    end_date=current_dt,
-                    frequency="daily",
-                    fields=["close"],
-                    count=1,
-                    fq=fq_mode,
+            elif t and t < Time(9, 25) and not is_futures_security(security):
+                prev_day = getattr(self.context, "previous_date", None)
+                prev_end = (
+                    prev_day
+                    if prev_day is not None
+                    else (current_dt.date() - timedelta(days=1))
                 )
+                with internal_replay_prefetch():
+                    dfp = api_get_price(
+                        security=security,
+                        end_date=prev_end,
+                        frequency="daily",
+                        fields=["close"],
+                        count=1,
+                        fq=fq_mode,
+                    )
+                if not dfp.empty:
+                    rowp = dfp.iloc[-1]
+                    src_ts = (
+                        pd.to_datetime(rowp["time"])
+                        if "time" in dfp.columns
+                        else (dfp.index[-1] if isinstance(dfp.index, pd.DatetimeIndex) else None)
+                    )
+                    if src_ts is None or pd.Timestamp(src_ts).date() < current_dt.date():
+                        return self._positive_price_or_none(rowp.get("close"))
+            else:
+                with internal_replay_prefetch():
+                    dfp = api_get_price(
+                        security=security,
+                        end_date=current_dt,
+                        frequency="daily",
+                        fields=["close"],
+                        count=1,
+                        fq=fq_mode,
+                    )
                 if not dfp.empty:
                     self._assert_price_row_visible(dfp, security, current_dt, daily=True)
                     rowp = dfp.iloc[-1]
@@ -4257,11 +4380,33 @@ class BacktestEngine:
     def _process_orders(self, current_dt: datetime):
         """输入回放时刻，处理新委托及挂单；无返回，更新订单、成交与组合。"""
         self._raise_if_backtest_data_error()
+        if getattr(self.context, "_after_trading_end", False):
+            # 盘后回调阶段绝不即时撮合回填今日成交，交由日终清理取消
+            return
         book = self._equity_limit_book
         queued = list(get_order_queue())
-        orders = list(book.pending.values()) + [
-            order for order in queued if order.order_id not in book.pending
-        ]
+        deferred_equity_orders: List[Order] = []
+        if (
+            not self.is_tick_backtest()
+            and (
+                getattr(self.context, "_before_close_execution", False)
+                or getattr(self.context, "_after_close_schedule", False)
+            )
+        ):
+            # 非 tick 权益收盘前回调与收市后调度（current_dt > close_dt）均不即时撮合权益委托：
+            # - 收盘前回调退出后由同刻收盘执行入口统一按 15:00 已完成最后一根 bar 撮合；
+            # - 收市后调度误单不查分钟不冻结，交由当日结束 _cancel_unprocessed_after_close_orders
+            #   统一标记 after_close_not_executable 取消，不带入次日。
+            # 期货委托不受影响，继续按既有路径处理。
+            futures_queued = [o for o in queued if is_futures_security(o.security)]
+            if not futures_queued:
+                return
+            deferred_equity_orders = [o for o in queued if not is_futures_security(o.security)]
+            orders = list(futures_queued)
+        else:
+            orders = list(book.pending.values()) + [
+                order for order in queued if order.order_id not in book.pending
+            ]
         if not orders:
             return
 
@@ -4314,6 +4459,17 @@ class BacktestEngine:
                     book.cancel(order.order_id, "terminal_order")
                     continue
                 self._register_order(order)
+                if (
+                    order.order_id in book.pending
+                    and (book.states.get(order.order_id) or {}).get("daily_open_pending")
+                ):
+                    if order.add_time.date() != current_dt.date():
+                        book.cancel(order.order_id, "day_expired")
+                    else:
+                        if not isinstance(getattr(order, "extra", None), dict):
+                            order.extra = {}
+                        order.extra["wait_reason"] = "daily_open_no_intraday_bars"
+                    continue
                 if (
                     self.is_tick_backtest()
                     and settings.options.get("tick_call_auction_queue")
@@ -4881,17 +5037,31 @@ class BacktestEngine:
                         log.debug(f"{order.security} 一次卖出全部可卖持仓 {final_amount}")
 
                 requested_amount = final_amount
+                volume_cap_cancel_reason = "insufficient_bar_volume"
                 if equity_bar is not None:
-                    daily_volume = book.daily_volume(order.security, current_dt)
-                    if daily_volume is None:
-                        order.status = OrderStatus.canceled
-                        order.extra["cancel_reason"] = "missing_daily_volume"
-                        continue
-                    final_amount = min(final_amount, book.volume_limit(daily_volume))
-                    if final_amount <= 0:
-                        order.status = OrderStatus.canceled
-                        order.extra["cancel_reason"] = "insufficient_daily_volume"
-                        continue
+                    if equity_bar.get("from_daily_open"):
+                        capped_amount, open_cancel_reason = book.resolve_daily_open_volume_limit(
+                            order, current_dt, final_amount
+                        )
+                        if open_cancel_reason is not None or capped_amount <= 0:
+                            order.status = OrderStatus.canceled
+                            order.extra["cancel_reason"] = (
+                                open_cancel_reason or "insufficient_prior_daily_volume"
+                            )
+                            continue
+                        final_amount = capped_amount
+                        volume_cap_cancel_reason = "insufficient_prior_daily_volume"
+                    else:
+                        bar_volume = equity_bar.get("volume")
+                        if bar_volume is None or bar_volume <= 0:
+                            order.status = OrderStatus.canceled
+                            order.extra["cancel_reason"] = "missing_or_zero_volume_minute"
+                            continue
+                        final_amount = min(final_amount, book.volume_limit(bar_volume))
+                        if final_amount <= 0:
+                            order.status = OrderStatus.canceled
+                            order.extra["cancel_reason"] = "insufficient_bar_volume"
+                            continue
                 trade_amount = final_amount
                 trade_value = trade_price * trade_amount
 
@@ -5009,7 +5179,7 @@ class BacktestEngine:
                         if prev_filled_before > 0
                         else OrderStatus.canceled
                     )
-                    order.extra["cancel_reason"] = "insufficient_daily_volume"
+                    order.extra["cancel_reason"] = volume_cap_cancel_reason
                 try:
                     extra = getattr(order, "extra", None)
                     if extra is None:
@@ -5025,8 +5195,13 @@ class BacktestEngine:
                 log.error(f"处理订单失败: {order.security}, 错误: {e}")
                 order.status = OrderStatus.rejected
 
-        # 清空订单队列
+        # 清空订单队列（若收盘前回调中同时存在延迟至收盘执行的权益委托，原样保留回队列）
         clear_order_queue()
+        if deferred_equity_orders:
+            from .orders import _enqueue_order
+
+            for deferred_order in deferred_equity_orders:
+                _enqueue_order(deferred_order)
 
         # 更新账户价值
         self.context.portfolio.update_value()

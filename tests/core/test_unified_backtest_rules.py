@@ -1218,12 +1218,13 @@ def test_engine_historical_china_fees_and_dividend_receivable_delay(tmp_path):
     """验证 historical_china_fees 跨 2023-08-28 印花税减半切换，以及 dividend_receivable_delay 到账守恒。"""
     pub = DatasetPublisher(tmp_path)
     days = ["2023-08-24", "2023-08-25", "2023-08-28", "2023-08-29", "2023-08-30"]
+    data_days = ["2023-08-23"] + days
     code = "600519.XSHG"
 
     _publish(
         pub,
         "trade_calendar",
-        pd.DataFrame([{"market": "XSHG", "trade_date": d, "is_open": True} for d in days]),
+        pd.DataFrame([{"market": "XSHG", "trade_date": d, "is_open": True} for d in data_days]),
     )
     _publish(
         pub,
@@ -1260,7 +1261,7 @@ def test_engine_historical_china_fees_and_dividend_receivable_delay(tmp_path):
                     "high_limit": 110.0,
                     "low_limit": 90.0,
                 }
-                for d in days
+                for d in data_days
             ]
         ),
     )
@@ -1315,7 +1316,7 @@ def test_engine_historical_china_fees_and_dividend_receivable_delay(tmp_path):
         pub,
         "adjustment_factor",
         pd.DataFrame(
-            [{"canonical_code": code, "trade_date": d, "factor": 1.0, "source_name": "fixture"} for d in days]
+            [{"canonical_code": code, "trade_date": d, "factor": 1.0, "source_name": "fixture"} for d in data_days]
         ),
     )
     set_data_provider(LocalBulletDataProvider({"workspace_root": str(tmp_path)}))
