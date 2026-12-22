@@ -14,7 +14,7 @@ import time
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from datetime import time as Time
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -1657,9 +1657,9 @@ class BacktestEngine:
             ):
                 # 09:30:00 连续竞价首帧先释放早盘静默期/顺延缓冲订单
                 self._flush_pre_continuous_orders(current_dt)
-        if tick_snapshot is not None and self._delayed_tick_orders:
-            # 先处理已到期的延迟 tick 订单，确保策略回调看到最新持仓
-            self._flush_due_tick_orders(current_dt)
+        if self._delayed_tick_orders:
+            # 所有回放事件先执行到时撤单，仅 Tick 事件可以释放延迟单撮合。
+            self._flush_due_tick_orders(current_dt, match_due=tick_snapshot is not None)
         is_after_close_tasks = bool(
             not self.is_tick_backtest()
             and tick_snapshot is None
@@ -1938,25 +1938,90 @@ class BacktestEngine:
         self._execute_time_point(snapshot.datetime, state=state, tick_snapshot=snapshot, **anchors)
         self._sync_tick_subscriptions(state.trade_day.date(), snapshot.datetime)
 
-    def _flush_due_tick_orders(self, current_dt: datetime) -> None:
-        """把已到期的延迟 tick 订单释放回订单队列并立即撮合。
+    @staticmethod
+    def _tick_cancel_reason(order: Order, current_dt: datetime) -> Optional[str]:
+        """读取订单的撤单生效时刻，与回放时钟比较并返回撤单原因。
+
+        输入订单和当前回放时刻；支持 datetime、ISO 时间字符串。不带时区的时间按
+        中国市场时钟解释，带时区时间换算为同一时钟。未设置或尚未到时返回
+        None，非法值返回明确的取消原因；本方法不修改订单或组合。
+        """
+        value = order.extra.get("tick_cancel_at") if isinstance(order.extra, dict) else None
+        if value is None:
+            return None
+        try:
+            cancel_at = (
+                datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if isinstance(value, str)
+                else value
+            )
+            if not isinstance(cancel_at, datetime) or pd.isna(cancel_at):
+                raise ValueError("tick_cancel_at 必须为有效 datetime 或 ISO 时间字符串")
+            if cancel_at.utcoffset() is not None:
+                cancel_at = cancel_at.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+            if current_dt.utcoffset() is not None:
+                current_dt = current_dt.astimezone(timezone(timedelta(hours=8))).replace(tzinfo=None)
+        except (TypeError, ValueError, OverflowError):
+            return "invalid_tick_cancel_at"
+        return "tick_cancel_at" if current_dt >= cancel_at else None
+
+    @staticmethod
+    def _mark_delayed_tick_order_canceled(order: Order, reason: str) -> bool:
+        """输入延迟单和撤单原因，保留已成交数量并返回本次是否撤单成功。
+
+        仅更新仍可撤销的订单状态和原因；延迟队列尚未冻结资产，因此不写资金或持仓。
+        """
+        if order.status not in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+            return False
+        order.status = OrderStatus.partly_canceled if order.filled > 0 else OrderStatus.canceled
+        if not isinstance(order.extra, dict):
+            order.extra = {}
+        order.extra["cancel_reason"] = reason
+        return True
+
+    def _cancel_delayed_tick_orders(
+        self, order_id: Optional[str] = None, reason: str = "user_cancel"
+    ) -> int:
+        """按可选订单 ID 取消延迟单，省略 ID 时取消全部，返回实际撤单笔数。
+
+        移除对应队列项并更新在途状态，保留已登记的订单及成交记录，不改变组合资产。
+        """
+        retained: List[Tuple[datetime, Order]] = []
+        count = 0
+        for due_dt, order in self._delayed_tick_orders:
+            if order_id is None or order.order_id == order_id:
+                count += self._mark_delayed_tick_order_canceled(order, reason)
+            else:
+                retained.append((due_dt, order))
+        self._delayed_tick_orders = retained
+        return count
+
+    def _flush_due_tick_orders(self, current_dt: datetime, *, match_due: bool = True) -> None:
+        """先撤销已到撤单时刻的延迟单，再按 Tick 事件释放到期订单撮合。
 
         Args:
             current_dt: 当前回放时刻。
+            match_due: Tick 事件为 True；调度事件仅检查撤单，为 False。
+
+        无返回，更新延迟队列、订单状态，撮合时更新组合和成交记录。
         """
-        if not self._delayed_tick_orders:
-            return
         due: List[Order] = []
         still_waiting: List[Tuple[datetime, Order]] = []
         for due_dt, queued_order in self._delayed_tick_orders:
+            if queued_order.status not in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
+                continue
+            cancel_reason = self._tick_cancel_reason(queued_order, current_dt)
+            if cancel_reason is not None:
+                self._mark_delayed_tick_order_canceled(queued_order, cancel_reason)
+                continue
             snap = self._tick_snapshots.get(queued_order.security)
-            if current_dt >= due_dt and snap is not None and snap.datetime >= due_dt:
+            if match_due and current_dt >= due_dt and snap is not None and snap.datetime >= due_dt:
                 due.append(queued_order)
             else:
                 still_waiting.append((due_dt, queued_order))
+        self._delayed_tick_orders = still_waiting
         if not due:
             return
-        self._delayed_tick_orders = still_waiting
         from .orders import _enqueue_order
 
         for queued_order in due:
@@ -1968,14 +2033,7 @@ class BacktestEngine:
 
     def _expire_delayed_tick_orders(self) -> None:
         """日终取消所有尚未到期的延迟 tick、早盘集合竞价与静默期缓冲订单。"""
-        if self._delayed_tick_orders:
-            for _, queued_order in self._delayed_tick_orders:
-                if queued_order.status in (OrderStatus.open, OrderStatus.new):
-                    queued_order.status = OrderStatus.canceled
-                    if not isinstance(queued_order.extra, dict):
-                        queued_order.extra = {}
-                    queued_order.extra["cancel_reason"] = "day_expired"
-            self._delayed_tick_orders.clear()
+        self._cancel_delayed_tick_orders(reason="day_expired")
         if self._call_auction_orders:
             for queued_order in self._call_auction_orders:
                 if queued_order.status in (OrderStatus.open, OrderStatus.new):
@@ -2470,14 +2528,7 @@ class BacktestEngine:
             current_dt: 当前强平时刻。
             reason: 强平原因标记（写入订单 extra.force_close_reason）。
         """
-        if self._delayed_tick_orders:
-            for _, queued_order in self._delayed_tick_orders:
-                if queued_order.status in (OrderStatus.open, OrderStatus.new):
-                    queued_order.status = OrderStatus.canceled
-                    if not isinstance(queued_order.extra, dict):
-                        queued_order.extra = {}
-                    queued_order.extra["cancel_reason"] = reason
-            self._delayed_tick_orders.clear()
+        self._cancel_delayed_tick_orders(reason=reason)
         if self._pre_continuous_orders:
             for _, queued_order in self._pre_continuous_orders:
                 if queued_order.status in (OrderStatus.open, OrderStatus.new, OrderStatus.filling):
@@ -4580,6 +4631,10 @@ class BacktestEngine:
                     if not isinstance(order.extra, dict):
                         order.extra = {}
                     if delay_sec > 0 and not order.extra.get("_tick_delay_released"):
+                        cancel_reason = self._tick_cancel_reason(order, current_dt)
+                        if cancel_reason is not None:
+                            self._mark_delayed_tick_order_canceled(order, cancel_reason)
+                            continue
                         due_dt = (order.add_time or current_dt) + timedelta(seconds=delay_sec)
                         if current_dt < due_dt:
                             self._delayed_tick_orders.append((due_dt, order))
@@ -5531,13 +5586,16 @@ class BacktestEngine:
             order.extra["cancel_reason"] = result.reject_reason or "partial_depth"
 
     def cancel_pending_order(self, order_id: str) -> bool:
-        """输入回测订单ID，返回是否撤销挂单；立即释放剩余冻结资源，无券商调用。"""
-        return self._equity_limit_book.cancel(order_id)
+        """输入回测订单ID，返回是否撤销挂单或延迟单；释放剩余冻结资源，无券商调用。"""
+        if self._equity_limit_book.cancel(order_id):
+            return True
+        return bool(self._cancel_delayed_tick_orders(order_id=str(order_id)))
 
     def cancel_pending_orders(self) -> int:
-        """取消本回测全部挂单；无参数，返回数量，并释放冻结资源。"""
+        """取消本回测全部挂单及延迟单；无参数，返回数量，并释放冻结资源。"""
         ids = list(self._equity_limit_book.pending)
-        return sum(self._equity_limit_book.cancel(order_id) for order_id in ids)
+        count = sum(self._equity_limit_book.cancel(order_id) for order_id in ids)
+        return count + self._cancel_delayed_tick_orders()
 
     def _register_order(self, order: Order) -> None:
         if not order:
