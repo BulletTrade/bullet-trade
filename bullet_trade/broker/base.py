@@ -198,6 +198,16 @@ class BrokerBase(ABC):
         """
         return []
 
+    def matches_recovered_order(
+        self, request: Dict[str, Any], snapshot: Dict[str, Any]
+    ) -> bool:
+        """用原提交请求和唯一候选回报补充核对委托身份，默认沿用引擎的通用校验。
+
+        适配器仅做本地只读比较，不发送请求。只有明确返回 True 才允许认领；
+        返回 False 或抛出异常时保留待确认状态，不得据此重发。
+        """
+        return True
+
     def get_open_orders(self) -> List[Dict[str, Any]]:
         """
         获取当日未完成订单列表，默认空实现。

@@ -23,7 +23,7 @@ from bullet_trade.remote import RemoteSubmissionUnknownError
 from bullet_trade.server.adapters.big_qmt import _ensure_gateway_submission_identity
 
 
-@pytest.mark.parametrize("identity", ["original", "big_qmt"])
+@pytest.mark.parametrize("identity", ["original", "big_qmt", "adapter"])
 def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path, identity):
     """输入临时目录及柜台回显类型，无返回；未知不重发，迟到部分成交可按柜台号查撤。"""
     reset_globals()
@@ -33,7 +33,7 @@ def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path, identity):
     runtime = str(tmp_path / "runtime")
     init_live_runtime(runtime)
     unknown = RemoteSubmissionUnknownError(
-        "broker.place_order", "original-key", {"account_key": "a"}
+        "broker.place_order", "original-key", {"account_key": "a", "reference": "original"}
     )
     rows = []
     broker = SimpleNamespace(
@@ -114,6 +114,25 @@ def test_unknown_keeps_original_key_and_is_not_requeued(tmp_path, identity):
         engine.get_orders()
         assert request.extra["submission_state"] == "unknown"
         broker.account_key = "a"
+        if identity == "adapter":
+            checked = []
+
+            def matches(original, snapshot):
+                """输入原请求及候选快照，记录核对参数，模拟异常、无结论、冲突及最终匹配。"""
+                checked.append((original["idempotency_key"], original["reference"]))
+                if snapshot.get("reference") == "error":
+                    raise ValueError("暂不能确认")
+                return snapshot.get("reference") and snapshot["reference"] == original["reference"]
+
+            broker.matches_recovered_order = matches
+            for reference in ("error", None, "other"):
+                rows[:] = [dict(partial, reference=reference)]
+                engine.get_orders()
+                assert request.extra["submission_state"] == "unknown"
+                assert not getattr(request, "_broker_order_id", None)
+                assert not request.filled
+            rows[:] = [dict(partial, reference="original")]
+            assert checked == [("original-key", "original")] * 3
         assert engine.get_open_orders()[request.order_id] is request
         assert request.status is OrderStatus.filling and request.filled == 40
         assert request.extra["submission_state"] == "accepted"

@@ -1110,8 +1110,8 @@ class LiveEngine:
                     order.extra.update(
                         submission_state="unknown", idempotency_key=exc.idempotency_key
                     )
-                    route = {k: exc.request_payload.get(k) for k in ("account_key", "sub_account_id")}
-                    self._pending_submissions.setdefault(exc.idempotency_key, (order, plan, route))
+                    request = dict(exc.request_payload, idempotency_key=exc.idempotency_key)
+                    self._pending_submissions.setdefault(exc.idempotency_key, (order, plan, request))
                     log.warning("委托结果待柜台确认 %s；仅按原号查询，不重发", order.security)
                 except LiveRuntimePersistenceError:
                     raise
@@ -1600,7 +1600,7 @@ class LiveEngine:
 
     def _reconcile_pending_submissions(self, snapshots: List[Dict[str, Any]]) -> None:
         """从原查询快照认回结果未知的委托，登记柜台号；无返回、不重发、不另查柜台。"""
-        for key, (order, plan, route) in list(self._pending_submissions.items()):
+        for key, (order, plan, request) in list(self._pending_submissions.items()):
             row = find_submission_order(key, snapshots)
             if not row:
                 continue
@@ -1611,6 +1611,7 @@ class LiveEngine:
                 or broker_id in self._broker_order_index
             ):
                 continue
+            route = {k: request.get(k) for k in ("account_key", "sub_account_id")}
             if any(getattr(self.broker, k, v) != v for k, v in route.items()):
                 continue
             if row.get("account_key") and row["account_key"] != (route["account_key"] or "default"):
@@ -1625,6 +1626,15 @@ class LiveEngine:
                 continue
             if self._maybe_float(row.get("amount") or row.get("volume")) != plan.amount:
                 continue
+            # 适配器只能缩小认领范围。单笔校验失败不能打断其他订单的同步。
+            matches = getattr(self.broker, "matches_recovered_order", None)
+            if callable(matches):
+                try:
+                    if matches(dict(request), dict(row)) is not True:
+                        continue
+                except Exception:
+                    log.warning("迟到委托身份核对异常，保留待确认状态 %s", order.security)
+                    continue
             remember = getattr(self.broker, "remember_recovered_order", None)
             if callable(remember):
                 remember(broker_id, row)
