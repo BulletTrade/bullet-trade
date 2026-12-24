@@ -1,4 +1,5 @@
 """
+作者 BruceLee
 文件职责:
     验证 Tick 回放模式下 get_current_data 的涨跌停/停牌元数据补齐、
     早盘集合竞价 09:25 前 day_open 防泄露保护、volume=0 早盘竞价 tick 指示量提取，
@@ -15,8 +16,8 @@ import pytest
 
 from bullet_trade.core import api as core_api
 from bullet_trade.core.engine import BacktestEngine
-from bullet_trade.core.models import Context, OrderStatus, Portfolio
-from bullet_trade.core.orders import LimitOrderStyle, order
+from bullet_trade.core.models import Context, OrderStatus, Portfolio, Position
+from bullet_trade.core.orders import LimitOrderStyle, MarketOrderStyle, order
 from bullet_trade.core.scheduler import run_daily, unschedule_all
 from bullet_trade.core.settings import OrderCost, reset_settings, set_option, set_order_cost
 from bullet_trade.data import api as data_api
@@ -304,3 +305,75 @@ def test_local_provider_get_ticks_parses_mixed_second_and_millisecond_trade_time
     assert len(out) == 2
     assert list(out["current"]) == [10.0, 10.1]
     assert out["time"].iloc[1] > out["time"].iloc[0]
+
+
+@pytest.mark.parametrize("style", [LimitOrderStyle, MarketOrderStyle])
+@pytest.mark.parametrize("mode,slip", [("relative", 0.003), ("absolute", 0.03)])
+@pytest.mark.parametrize(
+    "quantity,limit,upper,lower,expected",
+    [
+        (1000, 10.01, 11.00, 9.00, 10.01),
+        (1000, 10.20, 10.01, 9.00, 10.01),
+        (-1000, 9.99, 11.00, 9.00, 9.99),
+        (-1000, 9.80, 11.00, 9.99, 9.99),
+        (1000, 10.00, 11.00, 9.00, None),
+        (-1000, 10.00, 11.00, 9.00, None),
+    ],
+)
+def test_auction_slippage_respects_limits_and_cash(
+    monkeypatch, style, mode, slip, quantity, limit, upper, lower, expected
+):
+    """用限价及带保护价的市价单跑指定方向和滑点，核对成交、持仓与现金，未穿价不成交。"""
+    cash = 10_010.0
+    engine = _make_engine(cash=cash)
+    portfolio = engine.context.portfolio
+    if quantity < 0:
+        portfolio.positions[STOCK_A] = Position(
+            STOCK_A, total_amount=1000, closeable_amount=1000, avg_cost=10.0, price=10.0, value=10000.0
+        )
+    set_option("use_real_price", True)
+    set_option("tick_call_auction_queue", True)
+    set_option("tick_call_auction_strict_crossing", True)
+    set_option("tick_call_auction_extra_slippage", slip)
+    set_option("tick_call_auction_extra_slippage_mode", mode)
+    set_order_cost(
+        OrderCost(open_tax=0, close_tax=0, open_commission=0, close_commission=0, min_commission=0),
+        type="stock",
+    )
+    monkeypatch.setattr("bullet_trade.core.engine.get_security_info", lambda code: {"type": "stock"})
+    monkeypatch.setattr(
+        "bullet_trade.core.engine.api_get_price",
+        lambda **kwargs: pd.DataFrame(
+            {"open": [10.0], "high_limit": [upper], "low_limit": [lower], "paused": [0]},
+            index=pd.to_datetime([DAY]),
+        ),
+    )
+    monkeypatch.setattr(
+        "bullet_trade.core.engine._data_api_get_call_auction",
+        lambda code, **kwargs: pd.DataFrame([{"code": code, "current": 10.0, "volume": 500_000}]),
+    )
+    stream = _make_stream(STOCK_A, [{"time": 20240506092442.0, "current": 10.0, "volume": 200_000}])
+    monkeypatch.setattr("bullet_trade.core.engine.load_tick_day", lambda code, day: stream)
+    placed = []
+    engine.before_trading_start_func = lambda ctx: core_api.subscribe(STOCK_A, "tick")
+    run_daily(lambda ctx: placed.append(order(STOCK_A, quantity, style(limit))), time="09:24:45")
+    engine._run_trading_day(TRADE_DAY, PERIODS)
+
+    assert len(placed) == 1
+    if expected is None:
+        assert not engine.trades
+        assert portfolio.available_cash == cash
+        assert placed[0].extra["cancel_reason"] == "limit_not_crossed"
+        return
+    assert placed[0].status == OrderStatus.filled
+    assert len(engine.trades) == 1
+    trade = engine.trades[0]
+    assert placed[0].price == placed[0].extra["fill_price"] == trade.price
+    assert placed[0].filled == abs(quantity)
+    assert trade.amount == quantity
+    assert trade.price == pytest.approx(expected)
+    assert portfolio.available_cash == pytest.approx(cash - quantity * expected)
+    if quantity > 0:
+        assert portfolio.positions[STOCK_A].total_amount == quantity
+    else:
+        assert STOCK_A not in portfolio.positions

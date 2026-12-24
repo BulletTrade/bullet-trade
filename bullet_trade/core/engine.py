@@ -2214,7 +2214,10 @@ class BacktestEngine:
         if auc_slippage_mode not in ("relative", "absolute"):
             auc_slippage_mode = "relative"
 
-        def _apply_auction_slippage(base_price: float, buy_side: bool) -> float:
+        def _apply_auction_slippage(
+            base_price: float, buy_side: bool, order_limit: Optional[float], day_limit: float
+        ) -> float:
+            """按清盘价、方向、委托保护价和当日涨跌停价计算试算与结算共用价格，不改变撮合资格。"""
             if auc_extra_slippage <= 0.0:
                 return float(base_price)
             if auc_slippage_mode == "absolute":
@@ -2225,6 +2228,9 @@ class BacktestEngine:
                     if buy_side
                     else base_price * (1.0 - auc_extra_slippage)
                 )
+            for bound in (order_limit, day_limit):
+                if bound is not None and math.isfinite(bound) and bound > 0:
+                    adjusted = min(adjusted, bound) if buy_side else max(adjusted, bound)
             return max(1e-6, float(adjusted))
 
         deferred_sell_proceeds = 0.0
@@ -2297,7 +2303,7 @@ class BacktestEngine:
             else:
                 # 买入仅能使用批次开始及之前可用现金，绝不复用同次竞价卖单回款
                 available_cash = max(0.0, portfolio.available_cash)
-                est_buy_price = _apply_auction_slippage(open_price, True)
+                est_buy_price = _apply_auction_slippage(open_price, True, limit_price, high_limit)
 
                 def _est_buy_need(qty_val: int) -> float:
                     notional_val = qty_val * est_buy_price
@@ -2380,7 +2386,9 @@ class BacktestEngine:
 
             used_auction_qty[code] = prev_used + int(result.filled_quantity)
             trade_amount = int(result.filled_quantity)
-            trade_price = _apply_auction_slippage(float(result.exec_price), is_buy)
+            trade_price = _apply_auction_slippage(
+                float(result.exec_price), is_buy, limit_price, high_limit if is_buy else low_limit
+            )
             trade_value = (
                 float(result.total_notional)
                 if auc_extra_slippage <= 0.0
