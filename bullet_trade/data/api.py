@@ -2083,20 +2083,42 @@ class TickReplayCurrentData:
         self._requested[security] = None
         snapshot = self._engine.get_current_tick_snapshot(security)
         current_dt = self._context.current_dt
+        limits_getter = getattr(self._engine, "get_tick_day_limits", None)
+        paused_getter = getattr(self._engine, "get_tick_day_paused", None)
+        day_hi, day_lo = limits_getter(security) if callable(limits_getter) else (0.0, 0.0)
+        day_paused = bool(paused_getter(security)) if callable(paused_getter) else False
+
         if (
             snapshot is None
             or snapshot.datetime.date() != current_dt.date()
             or snapshot.datetime > current_dt
         ):
+            pre_open_hidden = bool(
+                get_settings().options.get("tick_call_auction_queue")
+                and current_dt.time() < Time(9, 25, 0)
+            )
             return _TickReplaySecurityUnitData(
-                security=security, source="tick_replay", day_open=None
+                security=security,
+                high_limit=float(day_hi or 0.0),
+                low_limit=float(day_lo or 0.0),
+                paused=day_paused,
+                source="tick_replay",
+                day_open=0.0 if pre_open_hidden else None,
             )
 
         # 同一时刻可能发布多笔行情；每次取当前快照，不能按 datetime 缓存。
         price = _optional_float(snapshot.current)
+        snap_hi = _optional_float(getattr(snapshot, "high_limit", None))
+        snap_lo = _optional_float(getattr(snapshot, "low_limit", None))
+        high_limit = snap_hi if snap_hi is not None and snap_hi > 0 else float(day_hi or 0.0)
+        low_limit = snap_lo if snap_lo is not None and snap_lo > 0 else float(day_lo or 0.0)
+        paused = bool(getattr(snapshot, "paused", False)) or day_paused
         return _TickReplaySecurityUnitData(
             security=security,
             last_price=price if price is not None and price > 0 else 0.0,
+            high_limit=high_limit,
+            low_limit=low_limit,
+            paused=paused,
             source="tick_replay",
             source_time=snapshot.datetime,
             bid_price1=_optional_float(snapshot.b1_p) or None,

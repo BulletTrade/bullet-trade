@@ -310,6 +310,8 @@ class BacktestEngine:
         self._tick_day: Optional[date] = None
         self._tick_day_open_prices: Dict[str, float] = {}
         self._tick_day_limits: Dict[str, Tuple[float, float]] = {}
+        self._tick_day_paused: Dict[str, bool] = {}
+        self._tick_paused_skipped: Set[str] = set()
         self._tick_delivery_started = False
 
         # 统一研究规则扩展状态（默认不激活，按 set_option 显式启用）
@@ -1908,9 +1910,23 @@ class BacktestEngine:
         if (
             settings.options.get("tick_call_auction_queue")
             and Time(9, 15, 0) <= snapshot.datetime.time() < Time(9, 25, 0)
-            and float(snapshot.volume or 0.0) > 0.0
         ):
-            self._call_auction_indicative_volume[tick_code] = float(snapshot.volume)
+            ind_vol = float(snapshot.volume or 0.0)
+            if ind_vol <= 0.0:
+                b1_p = float(snapshot.b1_p or 0.0)
+                a1_p = float(snapshot.a1_p or 0.0)
+                b1_v = float(snapshot.b1_v or 0.0)
+                a1_v = float(snapshot.a1_v or 0.0)
+                if (
+                    b1_p > 0.0
+                    and a1_p > 0.0
+                    and abs(b1_p - a1_p) <= 1e-6
+                    and b1_v > 0.0
+                    and a1_v > 0.0
+                ):
+                    ind_vol = min(b1_v, a1_v)
+            if ind_vol > 0.0:
+                self._call_auction_indicative_volume[tick_code] = ind_vol
         if settings.options.get("tick_orderbook_matching") and snapshot.datetime.time() >= Time(
             9, 30, 0
         ):
@@ -2185,6 +2201,31 @@ class BacktestEngine:
         ).strip().lower()
         enforce_star = bool(settings.options.get("enforce_star_min_lot", False))
         cash_budget = settings.options.get("equity_cash_budget", "fees_included")
+        raw_auc_slip = settings.options.get("tick_call_auction_extra_slippage", 0.0)
+        try:
+            auc_extra_slippage = float(raw_auc_slip or 0.0)
+        except (TypeError, ValueError):
+            auc_extra_slippage = 0.0
+        if not math.isfinite(auc_extra_slippage) or auc_extra_slippage < 0.0:
+            auc_extra_slippage = 0.0
+        auc_slippage_mode = str(
+            settings.options.get("tick_call_auction_extra_slippage_mode", "relative") or "relative"
+        ).strip().lower()
+        if auc_slippage_mode not in ("relative", "absolute"):
+            auc_slippage_mode = "relative"
+
+        def _apply_auction_slippage(base_price: float, buy_side: bool) -> float:
+            if auc_extra_slippage <= 0.0:
+                return float(base_price)
+            if auc_slippage_mode == "absolute":
+                adjusted = base_price + auc_extra_slippage if buy_side else base_price - auc_extra_slippage
+            else:
+                adjusted = (
+                    base_price * (1.0 + auc_extra_slippage)
+                    if buy_side
+                    else base_price * (1.0 - auc_extra_slippage)
+                )
+            return max(1e-6, float(adjusted))
 
         deferred_sell_proceeds = 0.0
         used_auction_qty: Dict[str, int] = {}
@@ -2256,9 +2297,10 @@ class BacktestEngine:
             else:
                 # 买入仅能使用批次开始及之前可用现金，绝不复用同次竞价卖单回款
                 available_cash = max(0.0, portfolio.available_cash)
+                est_buy_price = _apply_auction_slippage(open_price, True)
 
                 def _est_buy_need(qty_val: int) -> float:
-                    notional_val = qty_val * open_price
+                    notional_val = qty_val * est_buy_price
                     if cash_budget == "notional":
                         return self._round_equity_cash(notional_val)
                     fee_val, tax_val, _ = self._calculate_equity_fees(
@@ -2338,8 +2380,12 @@ class BacktestEngine:
 
             used_auction_qty[code] = prev_used + int(result.filled_quantity)
             trade_amount = int(result.filled_quantity)
-            trade_price = float(result.exec_price)
-            trade_value = float(result.total_notional)
+            trade_price = _apply_auction_slippage(float(result.exec_price), is_buy)
+            trade_value = (
+                float(result.total_notional)
+                if auc_extra_slippage <= 0.0
+                else float(trade_price * trade_amount)
+            )
             commission, tax, fee_breakdown = self._calculate_equity_fees(
                 security=code,
                 is_buy=is_buy,
@@ -2594,6 +2640,8 @@ class BacktestEngine:
         self._tick_snapshots.clear()
         self._tick_day_open_prices.clear()
         self._tick_day_limits.clear()
+        self._tick_day_paused.clear()
+        self._tick_paused_skipped.clear()
         self._tick_frame_consumed.clear()
         self._tick_halt_cooldown_until.clear()
         self._delayed_tick_orders.clear()
@@ -2606,8 +2654,11 @@ class BacktestEngine:
 
     def _load_tick_stream(
         self, code: str, day: date, cutoff_dt: Optional[datetime] = None
-    ) -> TickDayStream:
+    ) -> Optional[TickDayStream]:
         """加载单个标的的单日 tick 事件流。
+
+        对于日线元数据明确标记为全天停牌（``paused=True``）的标的，当日无 tick 属交易所正常行为，
+        跳过事件流加载并保留停牌状态；非停牌标的缺 tick 仍严格抛出 ``TickDataMissingError``。
 
         Args:
             code: 标的代码。
@@ -2615,11 +2666,16 @@ class BacktestEngine:
             cutoff_dt: 盘中新增订阅时的起投时刻，早于该时刻的 tick 不补投。
 
         Returns:
-            TickDayStream: 已按源时间戳稳定排序的事件流。
+            Optional[TickDayStream]: 已按源时间戳稳定排序的事件流；全天停牌无 tick 时返回 None。
 
         Raises:
-            TickDataMissingError: 当日无数据或加载失败，错误信息含代码与日期。
+            TickDataMissingError: 非停牌标的当日无数据或加载失败，错误信息含代码与日期。
         """
+
+        def _is_confirmed_paused() -> bool:
+            if code not in self._tick_day_paused and not self._tick_delivery_started:
+                self._prefetch_tick_day_open(code, day)
+            return bool(self._tick_day_paused.get(code, False))
 
         try:
             # 整日预取是引擎内部行为，取数窗口覆盖回放时钟之后属预期，
@@ -2627,12 +2683,20 @@ class BacktestEngine:
             with internal_replay_prefetch():
                 stream = load_tick_day(code, day)
         except TickDataMissingError:
+            if _is_confirmed_paused():
+                self._tick_paused_skipped.add(code)
+                log.debug(f"{code} 在 {day.isoformat()} 全天停牌，跳过当日 tick 流加载")
+                return None
             raise
         except Exception as exc:
             raise TickDataMissingError(
                 f"{code} 在 {day.isoformat()} 的 tick 数据加载失败: {exc}"
             ) from exc
         if stream is None or len(stream) == 0:
+            if _is_confirmed_paused():
+                self._tick_paused_skipped.add(code)
+                log.debug(f"{code} 在 {day.isoformat()} 全天停牌，跳过当日 tick 流加载")
+                return None
             raise TickDataMissingError(f"{code} 在 {day.isoformat()} 缺少 tick 数据")
         if cutoff_dt is not None:
             stream.skip_until_dt(cutoff_dt)
@@ -2651,24 +2715,24 @@ class BacktestEngine:
             )
             with internal_replay_prefetch():
                 if want_limits:
-                    try:
-                        frame = api_get_price(
-                            security=code,
-                            start_date=day,
-                            end_date=day,
-                            frequency="daily",
-                            fields=["open", "high_limit", "low_limit"],
-                            fq="none",
-                        )
-                    except Exception:
-                        frame = api_get_price(
-                            security=code,
-                            start_date=day,
-                            end_date=day,
-                            frequency="daily",
-                            fields=["open"],
-                            fq="none",
-                        )
+                    frame = None
+                    for field_list in (
+                        ["open", "high_limit", "low_limit", "paused"],
+                        ["open", "high_limit", "low_limit"],
+                        ["open"],
+                    ):
+                        try:
+                            frame = api_get_price(
+                                security=code,
+                                start_date=day,
+                                end_date=day,
+                                frequency="daily",
+                                fields=field_list,
+                                fq="none",
+                            )
+                            break
+                        except Exception:
+                            continue
                 else:
                     frame = api_get_price(
                         security=code,
@@ -2711,15 +2775,52 @@ class BacktestEngine:
                         break
             if hi_val > 0 or lo_val > 0:
                 self._tick_day_limits[code] = (hi_val, lo_val)
+            for column in (("paused", code), (code, "paused"), "paused"):
+                if column in row.index:
+                    raw_paused = row[column]
+                    if pd.isna(raw_paused):
+                        paused_flag = False
+                    elif isinstance(raw_paused, (bool, np.bool_)):
+                        paused_flag = bool(raw_paused)
+                    else:
+                        try:
+                            paused_flag = float(raw_paused) != 0.0
+                        except (TypeError, ValueError):
+                            paused_flag = bool(raw_paused)
+                    self._tick_day_paused[code] = paused_flag
+                    break
         except Exception as exc:
             log.warning(f"{code} 在 {day.isoformat()} 的日开盘价预取失败: {exc}")
 
     def get_tick_day_open(self, security: str) -> Optional[float]:
-        """返回已预取的当日开盘价；缺失时由策略行情读取明确报错。"""
+        """返回已预取的当日开盘价；缺失时由策略行情读取明确报错。
+
+        开启早盘集合竞价模式时，在 09:25:00 正式开盘价形成前返回 0.0，
+        防止盘前竞价阶段提前暴露当日开盘价。
+        """
 
         if self._tick_day != self.context.current_dt.date():
             return None
+        if (
+            bool(get_settings().options.get("tick_call_auction_queue"))
+            and self.context.current_dt.time() < Time(9, 25, 0)
+        ):
+            return 0.0
         return self._tick_day_open_prices.get(security)
+
+    def get_tick_day_limits(self, security: str) -> Tuple[float, float]:
+        """返回已预取的当日涨跌停价 ``(high_limit, low_limit)``，未缓存时返回 ``(0.0, 0.0)``。"""
+
+        if self._tick_day != self.context.current_dt.date():
+            return (0.0, 0.0)
+        return self._tick_day_limits.get(security, (0.0, 0.0))
+
+    def get_tick_day_paused(self, security: str) -> bool:
+        """返回已预取的当日停牌状态，未缓存时返回 ``False``。"""
+
+        if self._tick_day != self.context.current_dt.date():
+            return False
+        return bool(self._tick_day_paused.get(security, False))
 
     def _sync_tick_subscriptions(self, day: date, current_dt: datetime) -> None:
         """让订阅变更在回放时钟生效时点立即起效。
@@ -2732,11 +2833,14 @@ class BacktestEngine:
             TickDataMissingError: 新增订阅的标的当日缺数据。
         """
 
-        for code in sorted(self._tick_subscriptions - set(self._tick_streams)):
+        for code in sorted(
+            self._tick_subscriptions - set(self._tick_streams) - self._tick_paused_skipped
+        ):
             self._load_tick_stream(code, day, cutoff_dt=current_dt)
         for code in set(self._tick_streams) - self._tick_subscriptions:
             self._tick_streams.pop(code, None)
             self._tick_snapshots.pop(code, None)
+        self._tick_paused_skipped.intersection_update(self._tick_subscriptions)
 
     def _peek_next_tick(self) -> Tuple[Optional[str], Optional[datetime]]:
         """返回所有活跃事件流中最早的一笔 tick。
@@ -5376,13 +5480,24 @@ class BacktestEngine:
 
         depth_ratio = float(settings.options.get("tick_orderbook_depth_ratio", 1.0))
         extra_slippage = float(settings.options.get("tick_extra_slippage", 0.0) or 0.0)
+        extra_slippage_mode = str(
+            settings.options.get("tick_extra_slippage_mode", "absolute") or "absolute"
+        ).strip().lower()
+        if extra_slippage_mode not in ("absolute", "relative"):
+            extra_slippage_mode = "absolute"
         enforce_star = bool(settings.options.get("enforce_star_min_lot", False))
         consumed_key = (order.security, float(tick_snapshot.time))
         consumed_map = self._tick_frame_consumed.setdefault(consumed_key, {})
 
         # 买入前资金试算缩量（有对手卖盘时按卖一价+额外滑点估算；无对手卖盘时交给撮合返回 missing_bbo/涨停）
         if is_buy and tick_snapshot.asks:
-            est_price = float(limit_price) if limit_price is not None else float(tick_snapshot.asks[0][0]) + extra_slippage
+            ask1_price = float(tick_snapshot.asks[0][0])
+            slipped_ask1 = (
+                ask1_price * (1.0 + extra_slippage)
+                if extra_slippage_mode == "relative"
+                else ask1_price + extra_slippage
+            )
+            est_price = float(limit_price) if limit_price is not None else slipped_ask1
             if high_limit > 0:
                 est_price = min(est_price, high_limit)
             available_cash = max(0.0, portfolio.available_cash)
@@ -5430,6 +5545,7 @@ class BacktestEngine:
             low_limit=low_limit if low_limit > 0 else None,
             depth_ratio=depth_ratio,
             extra_slippage=extra_slippage,
+            extra_slippage_mode=extra_slippage_mode,
             consumed_volumes=working_consumed,
             enforce_star_min_lot=enforce_star,
             closeable_amount=closeable_amount,

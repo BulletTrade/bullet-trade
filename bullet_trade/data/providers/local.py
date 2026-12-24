@@ -71,6 +71,14 @@ def _expected_trade_5m_slots(
     return slots
 
 
+def _parse_datetime_series(values: Any) -> pd.Series:
+    """解析可能混含整秒与毫秒精度的本地时间戳序列。"""
+    try:
+        return pd.to_datetime(values, format="mixed")
+    except TypeError:
+        return pd.to_datetime(values)
+
+
 def _aggregate_1m_to_5m(
     frame_1m: pd.DataFrame,
     slots_5m: List[str],
@@ -90,7 +98,7 @@ def _aggregate_1m_to_5m(
     if frame_1m is None or frame_1m.empty or "trade_time" not in frame_1m.columns or not slots_5m:
         return pd.DataFrame()
     work = frame_1m.copy()
-    work["_ts"] = pd.to_datetime(work["trade_time"]).dt.strftime("%Y-%m-%d %H:%M:%S")
+    work["_ts"] = _parse_datetime_series(work["trade_time"]).dt.strftime("%Y-%m-%d %H:%M:%S")
     work = work.drop_duplicates(subset=["_ts"], keep="last").set_index("_ts")
 
     rows: List[Dict[str, Any]] = []
@@ -871,11 +879,11 @@ class LocalBulletDataProvider(DataProvider):
         # 统一解析时间戳用于过滤与排序，同时确保存在 float64 time 列以兼容 TickDayStream
         dt_series: Optional[pd.Series] = None
         if "trade_time" in frame.columns:
-            dt_series = pd.to_datetime(frame["trade_time"])
+            dt_series = _parse_datetime_series(frame["trade_time"])
         elif "dt" in frame.columns:
-            dt_series = pd.to_datetime(frame["dt"])
+            dt_series = _parse_datetime_series(frame["dt"])
         elif "datetime" in frame.columns:
-            dt_series = pd.to_datetime(frame["datetime"])
+            dt_series = _parse_datetime_series(frame["datetime"])
         elif "time" in frame.columns:
             if pd.api.types.is_numeric_dtype(frame["time"]):
                 from ..tick_replay import tick_times_to_datetimes
@@ -885,7 +893,7 @@ class LocalBulletDataProvider(DataProvider):
                     index=frame.index,
                 )
             else:
-                dt_series = pd.to_datetime(frame["time"])
+                dt_series = _parse_datetime_series(frame["time"])
 
         if dt_series is not None:
             if getattr(dt_series.dt, "tz", None) is not None:
