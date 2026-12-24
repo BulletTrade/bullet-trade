@@ -40,6 +40,7 @@ from ..data.tick_replay import (
     TickDataMissingError,
     TickDayStream,
     TickSnapshot,
+    is_confirmed_tick_pause,
     load_tick_day,
 )
 from .futures_account import (
@@ -2681,8 +2682,14 @@ class BacktestEngine:
         """
 
         def _is_confirmed_paused() -> bool:
-            if code not in self._tick_day_paused and not self._tick_delivery_started:
+            """缺流时核实当前证券当日停牌状态，缓存明确字段，盘中不读取日开盘价。"""
+            if code not in self._tick_day_paused and not self._tick_delivery_started and (
+                get_settings().options.get("tick_orderbook_matching")
+                or get_settings().options.get("tick_call_auction_queue")
+            ):
                 self._prefetch_tick_day_open(code, day)
+            if code not in self._tick_day_paused:
+                self._prefetch_tick_day_open(code, day, paused_only=True)
             return bool(self._tick_day_paused.get(code, False))
 
         try:
@@ -2713,8 +2720,8 @@ class BacktestEngine:
             self._prefetch_tick_day_open(code, day)
         return stream
 
-    def _prefetch_tick_day_open(self, code: str, day: date) -> None:
-        """首笔投递前预取真实日开盘价；不读取当日收盘等尚未形成的字段。"""
+    def _prefetch_tick_day_open(self, code: str, day: date, *, paused_only: bool = False) -> None:
+        """按证券和回放日缓存开盘元数据，缺流补查时仅取停牌标记，不更新价格，无返回值。"""
 
         try:
             want_limits = bool(
@@ -2722,7 +2729,12 @@ class BacktestEngine:
                 or get_settings().options.get("tick_call_auction_queue")
             )
             with internal_replay_prefetch():
-                if want_limits:
+                if paused_only:
+                    frame = api_get_price(
+                        security=code, start_date=day, end_date=day, frequency="daily",
+                        fields=["paused"], fq="none",
+                    )
+                elif want_limits:
                     frame = None
                     for field_list in (
                         ["open", "high_limit", "low_limit", "paused"],
@@ -2760,6 +2772,12 @@ class BacktestEngine:
             if rows.empty:
                 return
             row = rows.iloc[-1]
+            for column in (("paused", code), (code, "paused"), "paused"):
+                if column in row.index:
+                    self._tick_day_paused[code] = is_confirmed_tick_pause(row[column])
+                    break
+            if paused_only:
+                return
             for column in (("open", code), (code, "open"), "open"):
                 if column not in row.index:
                     continue
@@ -2783,22 +2801,8 @@ class BacktestEngine:
                         break
             if hi_val > 0 or lo_val > 0:
                 self._tick_day_limits[code] = (hi_val, lo_val)
-            for column in (("paused", code), (code, "paused"), "paused"):
-                if column in row.index:
-                    raw_paused = row[column]
-                    if pd.isna(raw_paused):
-                        paused_flag = False
-                    elif isinstance(raw_paused, (bool, np.bool_)):
-                        paused_flag = bool(raw_paused)
-                    else:
-                        try:
-                            paused_flag = float(raw_paused) != 0.0
-                        except (TypeError, ValueError):
-                            paused_flag = bool(raw_paused)
-                    self._tick_day_paused[code] = paused_flag
-                    break
         except Exception as exc:
-            log.warning(f"{code} 在 {day.isoformat()} 的日开盘价预取失败: {exc}")
+            log.warning(f"{code} 在 {day.isoformat()} 的日线元数据预取失败: {exc}")
 
     def get_tick_day_open(self, security: str) -> Optional[float]:
         """返回已预取的当日开盘价；缺失时由策略行情读取明确报错。

@@ -54,6 +54,18 @@ class TickDataMissingError(RuntimeError):
     """已订阅标的在某个交易日缺 tick 数据时抛出。"""
 
 
+def is_confirmed_tick_pause(value: Any) -> bool:
+    """解析日线或逐笔停牌标量，仅明确的真值或数字 1 表示停牌，不修改源记录。"""
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value == "true":
+            return True
+    try:
+        return float(value) == 1.0
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
 @dataclass(frozen=True)
 class TickSnapshot:
     """一笔 tick 快照。
@@ -497,8 +509,6 @@ class TickDayStream:
             bv = _to_float(record.get(f"b{level}_v"))
             if bp > 0 and bv > 0:
                 bids.append((bp, bv))
-        paused_raw = record.get("paused", False)
-        paused_flag = False if paused_raw is None or (isinstance(paused_raw, float) and np.isnan(paused_raw)) else bool(paused_raw)
         return TickSnapshot(
             code=self.code,
             datetime=self._datetimes[index],
@@ -507,7 +517,7 @@ class TickDayStream:
             bids=tuple(bids),
             high_limit=_to_float(record.get("high_limit")),
             low_limit=_to_float(record.get("low_limit")),
-            paused=paused_flag,
+            paused=is_confirmed_tick_pause(record.get("paused", False)),
             gap_seconds=self._gaps[index] if index < len(self._gaps) else 0.0,
             **values,
         )

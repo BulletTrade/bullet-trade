@@ -21,7 +21,7 @@ from bullet_trade.core.orders import LimitOrderStyle, MarketOrderStyle, order
 from bullet_trade.core.scheduler import run_daily, unschedule_all
 from bullet_trade.core.settings import OrderCost, reset_settings, set_option, set_order_cost
 from bullet_trade.data import api as data_api
-from bullet_trade.data.tick_replay import TickDayStream
+from bullet_trade.data.tick_replay import TickDataMissingError, TickDayStream
 
 STOCK_A = "000001.XSHE"
 STOCK_B = "600000.XSHG"
@@ -241,7 +241,6 @@ def test_call_auction_extra_slippage_and_relative_orderbook_slippage(monkeypatch
 
 def test_suspended_stock_without_ticks_skips_stream_while_active_missing_raises(monkeypatch):
     """验证全天停牌标的缺 tick 时跳过流加载且保留 paused=True；非停牌缺 tick 仍严格报错。"""
-    from bullet_trade.data.tick_replay import TickDataMissingError
 
     engine = _make_engine()
     set_option("tick_call_auction_queue", True)
@@ -377,3 +376,77 @@ def test_auction_slippage_respects_limits_and_cash(
         assert portfolio.positions[STOCK_A].total_amount == quantity
     else:
         assert STOCK_A not in portfolio.positions
+
+
+@pytest.mark.parametrize("auction", [False, True])
+@pytest.mark.parametrize("raw", [True, 1, "1", " True ", "1.0"])
+def test_confirmed_suspension_skips_missing_stream(monkeypatch, auction, raw):
+    """按请求字段返回当日停牌证据，普通和竞价模式均保留停牌状态且不产生交易。"""
+    engine = _make_engine()
+    set_option("tick_call_auction_queue", auction)
+    daily = pd.DataFrame(
+        {"open": [10.0], "high_limit": [11.0], "low_limit": [9.0], "paused": [raw]},
+        index=pd.to_datetime([DAY]),
+    )
+    monkeypatch.setattr("bullet_trade.core.engine.api_get_price", lambda **kw: daily[kw["fields"]])
+    monkeypatch.setattr("bullet_trade.core.engine.load_tick_day", lambda code, day: None)
+    engine.before_trading_start_func = lambda ctx: core_api.subscribe(STOCK_A, "tick")
+    observed = []
+    run_daily(lambda ctx: observed.append(data_api.get_current_data()[STOCK_A].paused), time="09:30")
+    engine._run_trading_day(TRADE_DAY, PERIODS)
+    assert observed == [True]
+    assert not engine.trades
+
+
+@pytest.mark.parametrize("raw", [False, 0, "False", "0", "unknown", "nan", -1, 2, None, pd.NA])
+def test_unconfirmed_pause_never_hides_missing_ticks(monkeypatch, raw):
+    """传入交易中、空值或未知标记，快照不能误报停牌，缺行情必须透传原异常。"""
+    stream = _make_stream(STOCK_A, [{"time": 20240506093000.0, "current": 10.0, "paused": raw}])
+    assert stream.peek().paused is False
+    engine = _make_engine()
+    set_option("tick_orderbook_matching", True)
+    monkeypatch.setattr(
+        "bullet_trade.core.engine.api_get_price",
+        lambda **kw: pd.DataFrame({"open": [10.0], "paused": [raw]}, index=pd.to_datetime([DAY])),
+    )
+
+    def missing(code, day):
+        """按证券和日期模拟缺少逐笔行情，抛出指定异常供上层验证。"""
+        raise TickDataMissingError(f"missing {code} {day}")
+
+    monkeypatch.setattr("bullet_trade.core.engine.load_tick_day", missing)
+    with pytest.raises(TickDataMissingError, match="missing " + STOCK_A):
+        engine._load_tick_stream(STOCK_A, DAY)
+
+
+@pytest.mark.parametrize("proof", ["today", "yesterday", "missing", "unavailable"])
+def test_intraday_suspension_check_reads_only_current_day_flag(monkeypatch, proof):
+    """模拟盘中缺流，只有当日停牌可跳过，旧证据和读取失败均不得吞错或缓存价格。"""
+    engine = _make_engine()
+    engine._tick_delivery_started = True
+    queries = []
+
+    def daily(**kwargs):
+        """记录行情请求，按样本返回可能带额外列的日线或抛出数据源异常。"""
+        queries.append(kwargs)
+        if proof == "unavailable":
+            raise ValueError("paused unavailable")
+        stamp = "2024-05-05" if proof == "yesterday" else DAY
+        data = {"open": [99.0], "high_limit": [109.0]}
+        if proof != "missing":
+            data["paused"] = ["True"]
+        return pd.DataFrame(data, index=pd.to_datetime([stamp]))
+
+    monkeypatch.setattr("bullet_trade.core.engine.api_get_price", daily)
+    monkeypatch.setattr("bullet_trade.core.engine.load_tick_day", lambda code, day: None)
+    if proof == "today":
+        assert engine._load_tick_stream(STOCK_A, DAY) is None
+        assert engine._tick_paused_skipped == {STOCK_A}
+    else:
+        with pytest.raises(TickDataMissingError, match=STOCK_A):
+            engine._load_tick_stream(STOCK_A, DAY)
+        assert not engine._tick_paused_skipped
+    assert len(queries) == 1
+    assert queries[0]["fields"] == ["paused"]
+    assert queries[0]["start_date"] == queries[0]["end_date"] == DAY
+    assert not engine._tick_day_open_prices and not engine._tick_day_limits
