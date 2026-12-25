@@ -14,6 +14,7 @@ from contextlib import nullcontext
 import os
 import re
 import sys
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, time as Time, date
 import importlib
@@ -66,7 +67,22 @@ from .settings import (
     PriceRelatedSlippage,
     StepRelatedSlippage,
 )
-from ..data.api import get_current_data, set_current_context, get_security_info, get_data_provider
+from ..data.api import (
+    get_current_data,
+    set_current_context,
+    get_security_info,
+    get_data_provider,
+    set_data_provider,
+)
+from ..data.providers.base import DataProvider
+from .live_tick_runtime import (
+    BrokerLedgerSnapshot,
+    LiveTick,
+    LiveTickOrderManager,
+    SerialTickDispatcher,
+    TERMINAL_ORDER_STATUSES,
+    parse_tick_cancel_at,
+)
 from ..utils.env_loader import (
     get_broker_config,
     get_live_trade_config,
@@ -148,6 +164,15 @@ class LiveConfig:
     portfolio_refresh_throttle_ms: int = 200
     fail_on_schedule_error: bool = False
     checkpoint_persistence_enabled: bool = False
+    tick_dispatch_mode: str = "legacy"
+    tick_queue_maxsize: int = 4096
+    tick_reconnect_delay_seconds: float = 5.0
+    tick_order_async_dispatch: bool = True
+    tick_post_order_sync_enabled: bool = False
+    tick_cancel_poll_interval_seconds: float = 0.25
+    tick_depth_size_unit: str = "lots"
+    fail_on_tick_error: bool = False
+    recovery_mode: str = "checkpoint"
 
     @classmethod
     def load(cls, overrides: Optional[Dict[str, Any]] = None) -> "LiveConfig":
@@ -161,6 +186,22 @@ class LiveConfig:
             ),
             default=False,
         )
+        tick_dispatch_mode = str(raw.get("tick_dispatch_mode", "legacy") or "legacy").strip().lower()
+        if tick_dispatch_mode not in {"legacy", "serial"}:
+            raise ValueError(f"不支持的 tick_dispatch_mode: {tick_dispatch_mode}")
+        recovery_mode = str(raw.get("recovery_mode", "checkpoint") or "checkpoint").strip().lower()
+        if recovery_mode not in {"checkpoint", "broker_ledger"}:
+            raise ValueError(f"不支持的 recovery_mode: {recovery_mode}")
+        if recovery_mode == "broker_ledger" and checkpoint_persistence_enabled:
+            raise ValueError("broker_ledger 恢复模式与严格 checkpoint_persistence_enabled 互斥")
+        tick_depth_size_unit = (
+            str(raw.get("tick_depth_size_unit", "lots") or "lots").strip().lower()
+        )
+        if tick_depth_size_unit not in {"lots", "shares"}:
+            raise ValueError(f"不支持的 tick_depth_size_unit: {tick_depth_size_unit}")
+        tick_queue_maxsize = int(raw.get("tick_queue_maxsize", 4096))
+        if tick_queue_maxsize <= 0:
+            raise ValueError("tick_queue_maxsize 必须大于 0")
         return cls(
             order_max_volume=int(raw.get("order_max_volume", 1_000_000)),
             trade_max_wait_time=int(raw.get("trade_max_wait_time", 16)),
@@ -174,7 +215,7 @@ class LiveConfig:
             g_autosave_interval=int(raw.get("g_autosave_interval", 60)),
             g_autosave_enabled=(
                 False
-                if checkpoint_persistence_enabled
+                if (checkpoint_persistence_enabled or recovery_mode == "broker_ledger")
                 else parse_bool(raw.get("g_autosave_enabled"), default=True)
             ),
             tick_subscription_limit=int(raw.get("tick_subscription_limit", 100)),
@@ -191,6 +232,21 @@ class LiveConfig:
             portfolio_refresh_throttle_ms=int(raw.get("portfolio_refresh_throttle_ms", 200)),
             fail_on_schedule_error=parse_bool(raw.get("fail_on_schedule_error"), default=False),
             checkpoint_persistence_enabled=checkpoint_persistence_enabled,
+            tick_dispatch_mode=tick_dispatch_mode,
+            tick_queue_maxsize=tick_queue_maxsize,
+            tick_reconnect_delay_seconds=float(raw.get("tick_reconnect_delay_seconds", 5.0)),
+            tick_order_async_dispatch=parse_bool(
+                raw.get("tick_order_async_dispatch"), default=True
+            ),
+            tick_post_order_sync_enabled=parse_bool(
+                raw.get("tick_post_order_sync_enabled"), default=False
+            ),
+            tick_cancel_poll_interval_seconds=float(
+                raw.get("tick_cancel_poll_interval_seconds", 0.25)
+            ),
+            tick_depth_size_unit=tick_depth_size_unit,
+            fail_on_tick_error=parse_bool(raw.get("fail_on_tick_error"), default=False),
+            recovery_mode=recovery_mode,
         )
 
 
@@ -222,6 +278,8 @@ class LiveEngine:
         broker_name: Optional[str] = None,
         live_config: Optional[Dict[str, Any]] = None,
         broker_factory: Optional[Callable[[], BrokerBase]] = None,
+        data_provider: Optional[Any] = None,
+        data_provider_factory: Optional[Callable[[], Any]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
         sleep_provider: Optional[Callable[[float], Awaitable[None]]] = None,
         data_source_router: Optional[DataSourceRouter] = None,
@@ -231,6 +289,11 @@ class LiveEngine:
         self.broker_name = broker_name
         self.config = LiveConfig.load(live_config)
         self._broker_factory = broker_factory
+        self._data_provider = data_provider
+        self._data_provider_factory = data_provider_factory
+        self._owns_data_provider = data_provider_factory is not None
+        self._previous_global_provider: Optional[Any] = None
+        self._global_provider_overridden: bool = False
         self._now = now_provider or datetime.now
         self._sleep = sleep_provider
         self.data_source_router = data_source_router
@@ -241,6 +304,11 @@ class LiveEngine:
         self._market_callbacks_enabled = False
         self._schedule_batch_active = False
         self._schedule_batch_failed_reason: Optional[str] = None
+        self._state_lock = threading.RLock()
+        self._in_serial_tick_callback: bool = False
+        self._serial_tick_dispatcher: Optional[SerialTickDispatcher] = None
+        self._tick_order_manager: Optional[LiveTickOrderManager] = None
+        self._last_ledger_recovery: Optional[BrokerLedgerSnapshot] = None
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._stop_event: Optional[asyncio.Event] = None
@@ -262,6 +330,8 @@ class LiveEngine:
         self.process_initialize_func: Optional[Callable] = None
         self.after_code_changed_func: Optional[Callable] = None
         self.handle_tick_func: Optional[Callable] = None
+        self.on_broker_ledger_recovered_func: Optional[Callable] = None
+        self.on_tick_stream_resync_func: Optional[Callable] = None
 
         self._current_day: Optional[date] = None
         self._previous_trade_day: Optional[date] = None
@@ -277,7 +347,7 @@ class LiveEngine:
 
         self._tick_symbols: Set[str] = set()
         self._tick_markets: Set[str] = set()
-        self._latest_ticks: Dict[str, Dict[str, Any]] = {}
+        self._latest_ticks: Dict[str, Any] = {}
         self._security_name_cache: Dict[str, str] = {}
 
         self._risk = get_global_risk_controller() if self.config.risk_check_enabled else None
@@ -288,7 +358,14 @@ class LiveEngine:
         self._broker_order_index: Dict[str, str] = {}
         self._pending_submissions: Dict[str, Tuple[Order, _ResolvedOrder, Dict[str, Any]]] = {}
         self._order_snapshot_debug_signatures: Dict[str, Tuple[Any, ...]] = {}
-        self._calendar_guard = TradingCalendarGuard(self.config)
+        self._calendar_guard = TradingCalendarGuard(
+            self.config,
+            provider_getter=(
+                self._resolve_data_provider
+                if (data_provider is not None or data_provider_factory is not None)
+                else None
+            ),
+        )
         self._initial_nav_synced: bool = False
         self._provider_tick_callback_bound: bool = False
         self._tick_subscription_updated: bool = False
@@ -297,6 +374,93 @@ class LiveEngine:
         self._g_autosave_started: bool = False
         self._runtime_ready_for_final_save: bool = False
         self.defer_order_processing: bool = self.config.checkpoint_persistence_enabled
+
+    def request_stop(self) -> None:
+        """线程安全地请求实盘引擎优雅停止。
+
+        Side Effects:
+            置位引擎停止事件；若事件循环正在运行则通过 ``call_soon_threadsafe`` 立即唤醒。
+        """
+
+        loop = self._loop
+        stop_event = self._stop_event
+        if stop_event is None:
+            return
+        if loop is not None and loop.is_running():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is loop:
+                stop_event.set()
+            else:
+                loop.call_soon_threadsafe(stop_event.set)
+        else:
+            stop_event.set()
+
+    def is_serial_tick_mode(self) -> bool:
+        """判断是否启用高频串行 Tick 实盘模式。
+
+        Returns:
+            bool: ``tick_dispatch_mode == "serial"`` 时返回 True。
+        """
+
+        cfg = getattr(self, "config", None)
+        return getattr(cfg, "tick_dispatch_mode", "legacy") == "serial"
+
+    def is_broker_ledger_recovery(self) -> bool:
+        """判断是否启用 Broker/账本权威恢复模式。
+
+        Returns:
+            bool: ``recovery_mode == "broker_ledger"`` 时返回 True。
+        """
+
+        cfg = getattr(self, "config", None)
+        return getattr(cfg, "recovery_mode", "checkpoint") == "broker_ledger"
+
+    def get_tick_runtime_metrics(self) -> Dict[str, Any]:
+        """获取串行 Tick 调度器的运行指标快照（非串行模式返回空字典）。
+
+        Returns:
+            Dict[str, Any]: 队列堆积、延迟分布与断流重连统计。
+        """
+
+        dispatcher = self._serial_tick_dispatcher
+        return dispatcher.metrics.snapshot() if dispatcher is not None else {}
+
+    def _resolve_data_provider(self) -> Any:
+        """解析当前实盘使用的行情数据提供者（优先显式注入的解耦 Provider）。
+
+        Returns:
+            Any: 显式注入的行情提供者或全局默认 DataProvider。
+        """
+
+        if self._data_provider is not None:
+            return self._data_provider
+        return get_data_provider()
+
+    def _ensure_data_provider_created(self) -> None:
+        """按需构造显式注入的解耦行情提供者，并在兼容时同步到数据层。
+
+        Side Effects:
+            调用 ``data_provider_factory`` 创建实例；若属于 ``DataProvider`` 子类，
+            同步设置全局数据源以便策略内 ``get_price``/``get_trade_days`` 复用，
+            并在引擎退出时恢复原全局数据源。
+        """
+
+        if self._data_provider is None and self._data_provider_factory is not None:
+            self._data_provider = self._data_provider_factory()
+            self._owns_data_provider = True
+        if isinstance(self._data_provider, DataProvider):
+            if not self._global_provider_overridden:
+                try:
+                    from ..data import api as data_api_module
+
+                    self._previous_global_provider = getattr(data_api_module, "_provider", None)
+                except Exception:
+                    self._previous_global_provider = None
+                set_data_provider(self._data_provider)
+                self._global_provider_overridden = True
 
     @staticmethod
     def _amount_from_value(value: float, price: float) -> int:
@@ -340,7 +504,10 @@ class LiveEngine:
             log.error(f"实盘引擎异常退出: {exc}", exc_info=True)
             exit_code = 2
         finally:
-            if getattr(self, "_runtime_ready_for_final_save", False):
+            if (
+                getattr(self, "_runtime_ready_for_final_save", False)
+                and not self.is_broker_ledger_recovery()
+            ):
                 try:
                     save_g()
                 except Exception as exc:
@@ -370,6 +537,9 @@ class LiveEngine:
             if bootstrapped:
                 await self.event_bus.emit(SystemStopEvent())
             await self._shutdown()
+        dispatcher = self._serial_tick_dispatcher
+        if dispatcher is not None and dispatcher.fatal_error is not None:
+            raise dispatcher.fatal_error
 
     # ------------------------------------------------------------------
     # 初始化 & 清理
@@ -394,6 +564,12 @@ class LiveEngine:
             if self.process_initialize_func is None:
                 self.process_initialize_func = getattr(module, "process_initialize", None)
             self.after_code_changed_func = getattr(module, "after_code_changed", None)
+            self.on_broker_ledger_recovered_func = getattr(
+                module,
+                "on_broker_ledger_recovered",
+                getattr(module, "recover_from_broker_ledger", None),
+            )
+            self.on_tick_stream_resync_func = getattr(module, "on_tick_stream_resync", None)
             if self.strategy_capability_requirements is None:
                 self.strategy_capability_requirements = (
                     self._read_static_strategy_capability_requirements(module)
@@ -401,11 +577,15 @@ class LiveEngine:
         else:
             self.handle_tick_func = None
             self.after_code_changed_func = None
+            self.on_broker_ledger_recovered_func = None
+            self.on_tick_stream_resync_func = None
 
+        self._ensure_data_provider_created()
         self._ensure_broker_created()
         self._acquire_live_locks()
 
-        init_live_runtime(self.config.runtime_dir)
+        if not self.is_broker_ledger_recovery():
+            init_live_runtime(self.config.runtime_dir)
         (
             restored_runtime,
             metadata,
@@ -480,6 +660,10 @@ class LiveEngine:
 
         self._startup_phase = "connecting"
         self._init_broker()
+        if self.is_broker_ledger_recovery():
+            ledger_snapshot = self._recover_from_broker_ledger()
+            if self.on_broker_ledger_recovered_func:
+                await self._call_hook(self.on_broker_ledger_recovered_func, ledger_snapshot)
         self._startup_phase = "ready"
 
         await self._call_hook(self.process_initialize_func)
@@ -502,15 +686,23 @@ class LiveEngine:
             log.warning(f"LiveEngine 调度重复检查失败: {exc}")
 
         self._migrate_scheduler_tasks()
-        self._snapshot_strategy_metadata(current_hash)
+        if not self.is_broker_ledger_recovery():
+            self._snapshot_strategy_metadata(current_hash)
 
-        self._tick_symbols = set(symbols)
-        self._tick_markets = set(markets)
-        should_sync_initial = not self._tick_subscription_updated and (
-            self._tick_symbols or self._tick_markets
-        )
-        if should_sync_initial:
-            self._sync_provider_subscription(initial=True)
+        if not self._tick_subscription_updated and not self.is_broker_ledger_recovery():
+            self._tick_symbols = set(symbols)
+            self._tick_markets = set(markets)
+
+        if self.is_serial_tick_mode():
+            self._start_serial_tick_runtime()
+            if self._tick_symbols or self._tick_markets:
+                self._sync_provider_subscription(initial=True)
+        else:
+            should_sync_initial = not self._tick_subscription_updated and (
+                self._tick_symbols or self._tick_markets
+            )
+            if should_sync_initial:
+                self._sync_provider_subscription(initial=True)
 
         self._start_background_jobs()
         if self.config.g_autosave_enabled:
@@ -533,6 +725,9 @@ class LiveEngine:
             RuntimeError: 严格 checkpoint 模式中的状态配对或 tick 约束不成立时抛出。
             LiveRuntimePersistenceError: 任一状态文件读取或解析失败时抛出。
         """
+
+        if self.is_broker_ledger_recovery():
+            return False, {}, set(), set(), None
 
         restored_runtime = runtime_restored()
         metadata = load_strategy_metadata()
@@ -599,6 +794,17 @@ class LiveEngine:
         self._startup_phase = "stopped"
         if self._stop_event:
             self._stop_event.set()
+
+        # 先释放推送流再退出串行消费线程，确保流关闭不与阻塞读队列争用同一线程。
+        if self._serial_tick_dispatcher is not None:
+            self._close_tick_stream_quietly()
+            self._serial_tick_dispatcher.stop(timeout=5.0)
+        if self._tick_order_manager is not None:
+            try:
+                await self._tick_order_manager.shutdown()
+            except Exception as exc:
+                log.warning(f"高频订单管理器关闭异常: {exc}")
+
         for task in self._background_tasks:
             task.cancel()
         for task in self._background_tasks:
@@ -609,6 +815,23 @@ class LiveEngine:
             except Exception as exc:
                 log.warning(f"后台任务退出异常: {exc}")
         self._background_tasks = []
+
+        if self._data_provider is not None:
+            if self._owns_data_provider:
+                closer = getattr(self._data_provider, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception as exc:
+                        log.warning(f"数据提供者关闭失败: {exc}")
+            if self._global_provider_overridden:
+                try:
+                    from ..data import api as data_api_module
+
+                    data_api_module._provider = self._previous_global_provider
+                except Exception:
+                    pass
+                self._global_provider_overridden = False
 
         if self.broker:
             try:
@@ -643,18 +866,44 @@ class LiveEngine:
 
     async def _sleep_until_calendar_retry(self, now: datetime) -> None:
         delay = self._calendar_guard.seconds_until_next_check(now)
-        sleeper = self._sleep or asyncio.sleep
+        if self._sleep is not None:
+            try:
+                await self._sleep(delay)
+            except asyncio.CancelledError:
+                raise
+            return
+        if self._stop_event is not None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                raise
+            return
         try:
-            await sleeper(delay)
+            await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise
 
     async def _sleep_until_next_minute(self, now: datetime) -> None:
         target = (now + timedelta(minutes=1)).replace(second=0, microsecond=0)
         delay = max(0.0, (target - self._now()).total_seconds())
-        sleeper = self._sleep or asyncio.sleep
+        if self._sleep is not None:
+            try:
+                await self._sleep(delay)
+            except asyncio.CancelledError:
+                raise
+            return
+        if self._stop_event is not None:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                raise
+            return
         try:
-            await sleeper(delay)
+            await asyncio.sleep(delay)
         except asyncio.CancelledError:
             raise
 
@@ -673,9 +922,10 @@ class LiveEngine:
             self.async_scheduler.set_market_periods_resolver(lambda _ref=None: self._market_periods)
         if self._strategy_start_date is None:
             self._strategy_start_date = current_date
-            self._persist_strategy_start_date()
+            if not self.is_broker_ledger_recovery():
+                self._persist_strategy_start_date()
         try:
-            provider = get_data_provider()
+            provider = self._resolve_data_provider()
             calendar_days = (
                 await asyncio.to_thread(
                     provider.get_trade_days,
@@ -736,7 +986,8 @@ class LiveEngine:
             if self.config.checkpoint_persistence_enabled:
                 save_g()
                 assert_live_runtime_healthy()
-            persist_scheduler_cursor(scheduled)
+            if not self.is_broker_ledger_recovery():
+                persist_scheduler_cursor(scheduled)
             self._last_schedule_dt = scheduled
             return
 
@@ -798,19 +1049,24 @@ class LiveEngine:
             assert_live_runtime_healthy()
         await self._process_orders(scheduled)
         assert_live_runtime_healthy()
-        persist_scheduler_cursor(scheduled)
+        if not self.is_broker_ledger_recovery():
+            persist_scheduler_cursor(scheduled)
         self._last_schedule_dt = scheduled
 
     def should_defer_order_processing(self) -> bool:
-        """判断订单入口是否应等待当前安全调度批次结束。
+        """判断订单入口是否应等待当前安全调度批次或串行 Tick 回调结束。
 
         Returns:
-            bool: 调度失败保护开启且批次未完成时返回 True。
+            bool: 调度失败保护批次未完成，或处于串行 Tick 回调内部等待批尾异步派发时返回 True。
 
         Side Effects:
-            无；仅读取引擎的调度批次状态。
+            无；仅读取引擎的调度批次与串行 Tick 状态。
         """
-        return self._schedule_batch_active or self._schedule_batch_failed_reason is not None
+        return (
+            self._schedule_batch_active
+            or self._schedule_batch_failed_reason is not None
+            or (self._in_serial_tick_callback and self.config.tick_order_async_dispatch)
+        )
 
     def _reject_schedule_batch_orders(
         self,
@@ -956,6 +1212,28 @@ class LiveEngine:
             submitted_buys: Dict[str, Dict[str, Any]] = {}
             for order in eligible_orders:
                 self._register_order(order)
+                raw_cancel_at = (
+                    order.extra.get("tick_cancel_at")
+                    if isinstance(getattr(order, "extra", None), dict)
+                    else None
+                )
+                if raw_cancel_at is not None:
+                    now_check = self._now()
+                    cancel_at, cancel_err = parse_tick_cancel_at(raw_cancel_at, now_check)
+                    if cancel_err is not None or (cancel_at is not None and now_check >= cancel_at):
+                        reject_code = cancel_err or "tick_cancel_at_expired"
+                        order.status = OrderStatus.rejected
+                        if not isinstance(getattr(order, "extra", None), dict):
+                            order.extra = {}
+                        order.extra["reject_reason"] = reject_code
+                        order.extra["cancel_reason"] = cancel_err or "tick_cancel_at"
+                        order.extra["broker_called"] = False
+                        log.info(
+                            "订单发单前已过期或有效期非法，拒绝提交 %s: %s",
+                            order.security,
+                            reject_code,
+                        )
+                        continue
                 if self._order_requires_realtime_snapshot(order) and current_data is None:
                     try:
                         order.status = OrderStatus.rejected
@@ -1155,26 +1433,210 @@ class LiveEngine:
                 "post_cost_reconcile", submitted_buys, order_snapshots, trade_snapshots
             )
 
+    async def _submit_single_live_order(
+        self,
+        order: Order,
+        *,
+        post_sync: bool = False,
+    ) -> bool:
+        """面向高频 Tick 实盘的解耦单笔下单执行，不阻塞行情消费线程。
+
+        Args:
+            order: 已排空待执行的 Order 实例。
+            post_sync: 提交完成后是否执行全量订单/成交/账户三连同步（高频模式默认 False）。
+
+        Returns:
+            bool: 已提交柜台或进入未知待确认态返回 True；前置门禁/风控/过期拒绝或失败返回 False。
+
+        Side Effects:
+            调用 BrokerBase.buy/sell，更新引擎订单索引、未知提交登记表及可选账本同步。
+        """
+
+        assert_live_runtime_healthy()
+        if not self.broker:
+            log.error("暂无券商实例，无法执行订单")
+            order.status = OrderStatus.rejected
+            return False
+        self._register_order(order)
+
+        raw_cancel_at = (
+            order.extra.get("tick_cancel_at")
+            if isinstance(getattr(order, "extra", None), dict)
+            else None
+        )
+        if raw_cancel_at is not None:
+            now_check = self._now()
+            cancel_at, cancel_err = parse_tick_cancel_at(raw_cancel_at, now_check)
+            if cancel_err is not None or (cancel_at is not None and now_check >= cancel_at):
+                reject_code = cancel_err or "tick_cancel_at_expired"
+                order.status = OrderStatus.rejected
+                if not isinstance(getattr(order, "extra", None), dict):
+                    order.extra = {}
+                order.extra["reject_reason"] = reject_code
+                order.extra["cancel_reason"] = cancel_err or "tick_cancel_at"
+                order.extra["broker_called"] = False
+                return False
+
+        requires_snapshot = self._order_requires_realtime_snapshot(order)
+        try:
+            self.validate_order_request(requires_snapshot)
+        except Exception as exc:
+            log.error(f"订单能力门禁拒绝 {order.security}: {exc}")
+            order.status = OrderStatus.rejected
+            return False
+
+        current_data = None
+        if requires_snapshot:
+            try:
+                current_data = get_current_data()
+            except Exception as exc:
+                log.warning(f"获取 current_data 失败，需实时价订单无法执行: {exc}")
+                order.status = OrderStatus.rejected
+                return False
+
+        plan = self._build_order_plan(order, current_data)
+        if not plan:
+            order.status = OrderStatus.canceled
+            return False
+
+        price_basis = plan.price if plan.price and plan.price > 0 else plan.last_price
+        order_value = float(plan.amount * max(price_basis, 0.0))
+        if order_value <= 0:
+            order.status = OrderStatus.rejected
+            return False
+
+        action = "buy" if plan.is_buy else "sell"
+        risk = self._risk
+        if risk:
+            open_position_symbols = self._get_open_position_symbols()
+            total_value = float(getattr(self.context.portfolio, "total_value", 0.0) or 0.0)
+            try:
+                risk.check_order(
+                    order_value=order_value,
+                    current_positions_count=len(open_position_symbols),
+                    security=plan.security,
+                    total_value=total_value,
+                    action=action,
+                )
+            except ValueError as risk_exc:
+                log.error(f"风控拒绝委托[{action}] {plan.security}: {risk_exc}")
+                order.status = OrderStatus.rejected
+                return False
+
+        price_arg = plan.price if plan.price and plan.price > 0 else None
+        market_flag = bool(plan.is_market)
+        try:
+            extra = getattr(order, "extra", None)
+            if not isinstance(extra, dict):
+                extra = {}
+                order.extra = extra
+            if price_arg is not None:
+                extra.setdefault("order_price", price_arg)
+                extra.setdefault("requested_order_price", price_arg)
+        except Exception:
+            pass
+
+        remark = self._prepare_order_metadata(order)
+        order_extra = self._order_extra_payload(order)
+        try:
+            assert_live_runtime_healthy()
+            order_kwargs: Dict[str, Any] = {
+                "wait_timeout": plan.wait_timeout,
+                "remark": remark,
+                "market": market_flag,
+            }
+            broker_fn = self.broker.buy if plan.is_buy else self.broker.sell
+            if order_extra and self._broker_method_accepts_extra(broker_fn):
+                order_kwargs["extra"] = order_extra
+            order_id = await broker_fn(
+                plan.security,
+                plan.amount,
+                price_arg,
+                **order_kwargs,
+            )
+            with self._state_lock:
+                setattr(order, "_broker_order_id", order_id)
+                if order_id:
+                    self._broker_order_index[str(order_id)] = order.order_id
+                if isinstance(getattr(order, "extra", None), dict):
+                    order.extra["broker_called"] = True
+                if order.status not in TERMINAL_ORDER_STATUSES:
+                    order.status = OrderStatus.open
+            if risk:
+                try:
+                    risk.record_trade(order_value, action=action)
+                except Exception:
+                    pass
+        except RemoteSubmissionUnknownError as exc:
+            with self._state_lock:
+                order.status = OrderStatus.new
+                order.extra = dict(order.extra or {})
+                order.extra.update(
+                    submission_state="unknown",
+                    idempotency_key=exc.idempotency_key,
+                    broker_called=True,
+                )
+                request = dict(exc.request_payload, idempotency_key=exc.idempotency_key)
+                self._pending_submissions.setdefault(exc.idempotency_key, (order, plan, request))
+            log.warning("高频委托结果待柜台确认 %s；仅按原号查询，不重发", order.security)
+            return True
+        except LiveRuntimePersistenceError:
+            raise
+        except Exception as exc:
+            log.error(f"高频委托失败 {order.security}: {exc}")
+            order.status = OrderStatus.rejected
+            return False
+
+        if post_sync:
+            try:
+                order_snapshots = await asyncio.to_thread(self._sync_orders_from_broker)
+                if order_snapshots:
+                    self._apply_order_snapshots(order_snapshots)
+                trade_snapshots = await asyncio.to_thread(self._sync_trades_from_broker)
+                if trade_snapshots:
+                    self._apply_trade_snapshots(trade_snapshots)
+                await asyncio.to_thread(self.refresh_account_snapshot, True)
+            except Exception as exc:
+                log.debug(f"高频发单后同步异常: {exc}")
+        return True
+
+    def cancel_live_order(self, order_or_id: Any, reason: str = "manual_cancel") -> bool:
+        """高频串行 Tick 模式下的非阻塞撤单入口（支持本地单号、柜台单号与未知提交态）。
+
+        Args:
+            order_or_id: Order 实例、本地 order_id 或 broker_order_id。
+            reason: 撤单原因标记。
+
+        Returns:
+            bool: 本地拦截或异步撤单登记成功返回 True。
+        """
+
+        manager = self._tick_order_manager
+        if manager is None:
+            return False
+        return manager.request_cancel(order_or_id, reason=reason)
+
     def _register_order(self, order: Order) -> None:
         if not order:
             return
         oid = str(getattr(order, "order_id", "") or "")
         if not oid:
             return
-        if oid not in self._orders:
-            self._orders[oid] = order
-        broker_id = getattr(order, "_broker_order_id", None)
-        if broker_id:
-            self._broker_order_index[str(broker_id)] = oid
-        # 实盘下单先置为 new，提交后再转 open
-        if getattr(order, "_broker_order_id", None) is None:
-            try:
-                if isinstance(order.status, OrderStatus) and order.status == OrderStatus.open:
-                    order.status = OrderStatus.new
-                elif str(order.status) == OrderStatus.open.value:
-                    order.status = OrderStatus.new
-            except Exception:
-                pass
+        with self._state_lock:
+            if oid not in self._orders:
+                self._orders[oid] = order
+            broker_id = getattr(order, "_broker_order_id", None)
+            if broker_id:
+                self._broker_order_index[str(broker_id)] = oid
+            # 实盘下单先置为 new，提交后再转 open
+            if getattr(order, "_broker_order_id", None) is None:
+                try:
+                    if isinstance(order.status, OrderStatus) and order.status == OrderStatus.open:
+                        order.status = OrderStatus.new
+                    elif str(order.status) == OrderStatus.open.value:
+                        order.status = OrderStatus.new
+                except Exception:
+                    pass
 
     def _sanitize_strategy_label(self, raw: Optional[str]) -> str:
         if not raw:
@@ -1646,118 +2108,119 @@ class LiveEngine:
     def _apply_order_snapshots(self, snapshots: List[Dict[str, Any]]) -> None:
         if not snapshots:
             return
-        if self._pending_submissions:
-            self._reconcile_pending_submissions(snapshots)
-        for snap in snapshots:
-            if not isinstance(snap, dict):
-                continue
-            broker_oid = snap.get("order_id") or snap.get("entrust_id")
-            if not broker_oid:
-                continue
-            mapped_oid = self._broker_order_index.get(str(broker_oid))
-            if not mapped_oid:
-                continue
-            order = self._orders.get(mapped_oid)
-            if not order:
-                continue
-            status = snap.get("status") or snap.get("state")
-            if status is not None:
-                try:
-                    order.status = self._coerce_status(status)
-                except Exception:
-                    pass
-            price = self._resolve_snapshot_fill_price(snap)
-            if price is None:
-                price = self._maybe_float(snap.get("price"))
-            if price is not None:
-                try:
-                    order.price = float(price or 0)
-                except Exception:
-                    pass
-            amount = snap.get("amount")
-            if amount is None:
-                amount = snap.get("order_volume") or snap.get("volume")
-            if amount is not None:
-                try:
-                    order.amount = int(amount or 0)
-                except Exception:
-                    pass
-            filled = self._snapshot_filled_amount(snap)
-            if filled is not None:
-                try:
-                    order.filled = int(filled or 0)
-                except Exception:
-                    pass
-            is_buy = snap.get("is_buy")
-            if is_buy is None:
-                is_buy = snap.get("isBuy")
-            if is_buy is not None:
-                try:
-                    order.is_buy = bool(is_buy)
-                except Exception:
-                    pass
-            order_remark = snap.get("order_remark") or snap.get("remark")
-            strategy_name = snap.get("strategy_name")
-            order_price = snap.get("order_price")
-            style_type = str(snap.get("style_type") or snap.get("style") or "").strip().lower()
-            settlement_state = snap.get("settlement_state")
-            settlement_pending_reason = snap.get("settlement_pending_reason")
-            if (
-                order_remark
-                or strategy_name
-                or order_price is not None
-                or settlement_state not in (None, "")
-                or settlement_pending_reason not in (None, "")
-            ):
-                try:
-                    extra = getattr(order, "extra", None)
-                    if extra is None:
-                        order.extra = {}
-                        extra = order.extra
-                    if order_remark:
-                        extra["order_remark"] = order_remark
-                    if strategy_name:
-                        extra["strategy_name"] = strategy_name
-                    if order_price is not None:
-                        existing_order_price = extra.get("order_price")
-                        if (
-                            style_type == "market"
-                            and existing_order_price is not None
-                            and existing_order_price != order_price
-                        ):
-                            extra.setdefault("requested_order_price", existing_order_price)
-                            extra["broker_order_price"] = order_price
-                        else:
-                            extra["order_price"] = order_price
-                    if settlement_state not in (None, ""):
-                        extra["settlement_state"] = settlement_state
-                    if settlement_pending_reason not in (None, ""):
-                        extra["settlement_pending_reason"] = settlement_pending_reason
-                except Exception:
-                    pass
-            normalized_status = self._normalize_status(getattr(order, "status", None))
-            resolved_price = getattr(order, "price", None)
-            resolved_filled = getattr(order, "filled", None)
-            if self._remember_order_snapshot_debug_signature(
-                mapped_oid,
-                status=normalized_status,
-                filled=resolved_filled,
-                price=resolved_price,
-                order_price=order_price,
-            ):
-                self._order_debug(
-                    "apply_order_snapshot",
-                    local_order_id=mapped_oid,
-                    broker_order_id=broker_oid,
+        with self._state_lock:
+            if self._pending_submissions:
+                self._reconcile_pending_submissions(snapshots)
+            for snap in snapshots:
+                if not isinstance(snap, dict):
+                    continue
+                broker_oid = snap.get("order_id") or snap.get("entrust_id")
+                if not broker_oid:
+                    continue
+                mapped_oid = self._broker_order_index.get(str(broker_oid))
+                if not mapped_oid:
+                    continue
+                order = self._orders.get(mapped_oid)
+                if not order:
+                    continue
+                status = snap.get("status") or snap.get("state")
+                if status is not None:
+                    try:
+                        order.status = self._coerce_status(status)
+                    except Exception:
+                        pass
+                price = self._resolve_snapshot_fill_price(snap)
+                if price is None:
+                    price = self._maybe_float(snap.get("price"))
+                if price is not None:
+                    try:
+                        order.price = float(price or 0)
+                    except Exception:
+                        pass
+                amount = snap.get("amount")
+                if amount is None:
+                    amount = snap.get("order_volume") or snap.get("volume")
+                if amount is not None:
+                    try:
+                        order.amount = int(amount or 0)
+                    except Exception:
+                        pass
+                filled = self._snapshot_filled_amount(snap)
+                if filled is not None:
+                    try:
+                        order.filled = int(filled or 0)
+                    except Exception:
+                        pass
+                is_buy = snap.get("is_buy")
+                if is_buy is None:
+                    is_buy = snap.get("isBuy")
+                if is_buy is not None:
+                    try:
+                        order.is_buy = bool(is_buy)
+                    except Exception:
+                        pass
+                order_remark = snap.get("order_remark") or snap.get("remark")
+                strategy_name = snap.get("strategy_name")
+                order_price = snap.get("order_price")
+                style_type = str(snap.get("style_type") or snap.get("style") or "").strip().lower()
+                settlement_state = snap.get("settlement_state")
+                settlement_pending_reason = snap.get("settlement_pending_reason")
+                if (
+                    order_remark
+                    or strategy_name
+                    or order_price is not None
+                    or settlement_state not in (None, "")
+                    or settlement_pending_reason not in (None, "")
+                ):
+                    try:
+                        extra = getattr(order, "extra", None)
+                        if extra is None:
+                            order.extra = {}
+                            extra = order.extra
+                        if order_remark:
+                            extra["order_remark"] = order_remark
+                        if strategy_name:
+                            extra["strategy_name"] = strategy_name
+                        if order_price is not None:
+                            existing_order_price = extra.get("order_price")
+                            if (
+                                style_type == "market"
+                                and existing_order_price is not None
+                                and existing_order_price != order_price
+                            ):
+                                extra.setdefault("requested_order_price", existing_order_price)
+                                extra["broker_order_price"] = order_price
+                            else:
+                                extra["order_price"] = order_price
+                        if settlement_state not in (None, ""):
+                            extra["settlement_state"] = settlement_state
+                        if settlement_pending_reason not in (None, ""):
+                            extra["settlement_pending_reason"] = settlement_pending_reason
+                    except Exception:
+                        pass
+                normalized_status = self._normalize_status(getattr(order, "status", None))
+                resolved_price = getattr(order, "price", None)
+                resolved_filled = getattr(order, "filled", None)
+                if self._remember_order_snapshot_debug_signature(
+                    mapped_oid,
                     status=normalized_status,
-                    resolved_price=resolved_price,
-                    requested_order_price=getattr(order, "extra", {}).get("requested_order_price")
-                    or getattr(order, "extra", {}).get("order_price"),
-                    broker_order_price=getattr(order, "extra", {}).get("broker_order_price"),
-                    amount=getattr(order, "amount", None),
                     filled=resolved_filled,
-                    snapshot=self._compact_order_snapshot(snap),
-                )
+                    price=resolved_price,
+                    order_price=order_price,
+                ):
+                    self._order_debug(
+                        "apply_order_snapshot",
+                        local_order_id=mapped_oid,
+                        broker_order_id=broker_oid,
+                        status=normalized_status,
+                        resolved_price=resolved_price,
+                        requested_order_price=getattr(order, "extra", {}).get("requested_order_price")
+                        or getattr(order, "extra", {}).get("order_price"),
+                        broker_order_price=getattr(order, "extra", {}).get("broker_order_price"),
+                        amount=getattr(order, "amount", None),
+                        filled=resolved_filled,
+                        snapshot=self._compact_order_snapshot(snap),
+                    )
 
     def _snapshot_is_buy(self, snapshot: Dict[str, Any]) -> Optional[bool]:
         raw = snapshot.get("is_buy")
@@ -1889,6 +2352,9 @@ class LiveEngine:
             extra["settlement_state"] = settlement_state
         if settlement_pending_reason not in (None, ""):
             extra["settlement_pending_reason"] = settlement_pending_reason
+        submission_state = snapshot.get("submission_state")
+        if submission_state not in (None, ""):
+            extra["submission_state"] = submission_state
 
         return Order(
             order_id=broker_order_id,
@@ -2009,13 +2475,14 @@ class LiveEngine:
     def _apply_trade_snapshots(self, snapshots: List[Dict[str, Any]]) -> None:
         if not snapshots:
             return
-        for snap in snapshots:
-            if not isinstance(snap, dict):
-                continue
-            trade = self._build_trade_from_snapshot(snap)
-            if not trade or not trade.trade_id:
-                continue
-            self._trades[trade.trade_id] = trade
+        with self._state_lock:
+            for snap in snapshots:
+                if not isinstance(snap, dict):
+                    continue
+                trade = self._build_trade_from_snapshot(snap)
+                if not trade or not trade.trade_id:
+                    continue
+                self._trades[trade.trade_id] = trade
 
     def get_orders(
         self,
@@ -2043,19 +2510,20 @@ class LiveEngine:
                 security=security,
                 status_val=status_val,
             )
-        if not self._orders:
-            return {}
-        target_id = str(order_id) if order_id is not None else None
-        result: Dict[str, Order] = {}
-        for oid, order in self._orders.items():
-            if target_id and oid != target_id:
-                continue
-            if security and order.security != security:
-                continue
-            if status_val is not None and self._status_value(order.status) != status_val:
-                continue
-            result[oid] = order
-        return result
+        with self._state_lock:
+            if not self._orders:
+                return {}
+            target_id = str(order_id) if order_id is not None else None
+            result: Dict[str, Order] = {}
+            for oid, order in list(self._orders.items()):
+                if target_id and oid != target_id:
+                    continue
+                if security and order.security != security:
+                    continue
+                if status_val is not None and self._status_value(order.status) != status_val:
+                    continue
+                result[oid] = order
+            return result
 
     def get_open_orders(self) -> Dict[str, Order]:
         open_states = {
@@ -2082,17 +2550,18 @@ class LiveEngine:
     ) -> Dict[str, Trade]:
         snapshots = self._sync_trades_from_broker(strict=strict)
         self._apply_trade_snapshots(snapshots)
-        if not self._trades:
-            return {}
-        target_id = str(order_id) if order_id is not None else None
-        result: Dict[str, Trade] = {}
-        for tid, trade in self._trades.items():
-            if target_id and trade.order_id != target_id:
-                continue
-            if security and trade.security != security:
-                continue
-            result[tid] = trade
-        return result
+        with self._state_lock:
+            if not self._trades:
+                return {}
+            target_id = str(order_id) if order_id is not None else None
+            result: Dict[str, Trade] = {}
+            for tid, trade in list(self._trades.items()):
+                if target_id and trade.order_id != target_id:
+                    continue
+                if security and trade.security != security:
+                    continue
+                result[tid] = trade
+            return result
 
     @staticmethod
     def _order_requires_realtime_snapshot(order: Order) -> bool:
@@ -2315,9 +2784,13 @@ class LiveEngine:
         self._tick_subscription_updated = True
         self._tick_symbols.update(symbols)
         self._tick_markets.update(markets)
-        persist_subscription_state(self._tick_symbols, self._tick_markets)
+        if not self.is_broker_ledger_recovery():
+            persist_subscription_state(self._tick_symbols, self._tick_markets)
 
-        self._sync_provider_subscription()
+        # 串行高频模式在 _bootstrap 完成账本恢复与 process_initialize 后统一开启订阅；
+        # 运行中动态追加订阅则立即同步。
+        if not self.is_serial_tick_mode() or self._serial_tick_dispatcher is not None:
+            self._sync_provider_subscription()
         log.info(
             "已登记 tick 订阅: symbols=%s markets=%s",
             list(self._tick_symbols),
@@ -2332,7 +2805,8 @@ class LiveEngine:
             self._tick_symbols.discard(sym)
         for mk in markets:
             self._tick_markets.discard(mk)
-        persist_subscription_state(self._tick_symbols, self._tick_markets)
+        if not self.is_broker_ledger_recovery():
+            persist_subscription_state(self._tick_symbols, self._tick_markets)
         self._sync_provider_subscription(
             unsubscribe=True, symbols=list(symbols), markets=list(markets)
         )
@@ -2343,10 +2817,11 @@ class LiveEngine:
         self._tick_subscription_updated = True
         self._tick_symbols.clear()
         self._tick_markets.clear()
-        persist_subscription_state(self._tick_symbols, self._tick_markets)
+        if not self.is_broker_ledger_recovery():
+            persist_subscription_state(self._tick_symbols, self._tick_markets)
         self._sync_provider_subscription(unsubscribe=True, symbols=None, markets=None)
 
-    def get_current_tick_snapshot(self, symbol: str) -> Optional[Dict[str, Any]]:
+    def get_current_tick_snapshot(self, symbol: str) -> Optional[Any]:
         if symbol in self._latest_ticks:
             return self._latest_ticks[symbol]
         tick = self._fetch_tick_snapshot(symbol)
@@ -2354,7 +2829,14 @@ class LiveEngine:
             self._latest_ticks[symbol] = tick
         return tick
 
-    def _fetch_tick_snapshot(self, symbol: str) -> Optional[Dict[str, Any]]:
+    def _fetch_tick_snapshot(self, symbol: str) -> Optional[Any]:
+        if self._data_provider is not None and hasattr(self._data_provider, "get_current_tick"):
+            try:
+                tick = self._data_provider.get_current_tick(symbol)
+                if tick:
+                    return tick
+            except Exception:
+                return None
         try:
             if self.broker and hasattr(self.broker, "get_current_tick"):
                 tick = self.broker.get_current_tick(symbol)  # type: ignore[attr-defined]
@@ -2363,7 +2845,7 @@ class LiveEngine:
         except Exception:
             return None
         try:
-            provider = get_data_provider()
+            provider = self._resolve_data_provider()
             if provider and hasattr(provider, "get_current_tick"):
                 return provider.get_current_tick(symbol)  # type: ignore[attr-defined]
         except Exception:
@@ -2381,30 +2863,284 @@ class LiveEngine:
         将当前订阅状态同步给数据提供者。
         """
         try:
-            provider = get_data_provider()
+            provider = self._resolve_data_provider()
             if not provider:
                 return
             if unsubscribe:
-                provider.unsubscribe_ticks(symbols)  # type: ignore[attr-defined]
+                unsub_ticks = getattr(provider, "unsubscribe_ticks", None)
+                if callable(unsub_ticks):
+                    unsub_ticks(symbols)
                 if markets:
-                    provider.unsubscribe_markets(markets)  # type: ignore[attr-defined]
+                    unsub_markets = getattr(provider, "unsubscribe_markets", None)
+                    if callable(unsub_markets):
+                        unsub_markets(markets)
                 return
             # subscribe
-            if self.handle_tick_func and hasattr(provider, "set_tick_callback"):
+            if self.is_serial_tick_mode() and self._serial_tick_dispatcher is not None:
+                if self.handle_tick_func and hasattr(provider, "set_tick_callback"):
+                    provider.set_tick_callback(self._serial_tick_dispatcher.enqueue)
+                    self._provider_tick_callback_bound = True
+                if hasattr(provider, "set_status_callback"):
+                    provider.set_status_callback(self._serial_tick_dispatcher.on_status)
+            elif self.handle_tick_func and hasattr(provider, "set_tick_callback"):
                 provider.set_tick_callback(self._provider_tick_callback)  # type: ignore[attr-defined]
                 self._provider_tick_callback_bound = True
             if self._tick_symbols:
-                provider.subscribe_ticks(list(self._tick_symbols))  # type: ignore[attr-defined]
+                sub_ticks = getattr(provider, "subscribe_ticks", None)
+                if callable(sub_ticks):
+                    sub_ticks(list(self._tick_symbols))
             if self._tick_markets:
-                provider.subscribe_markets(list(self._tick_markets))  # type: ignore[attr-defined]
+                sub_markets = getattr(provider, "subscribe_markets", None)
+                if callable(sub_markets):
+                    sub_markets(list(self._tick_markets))
             if initial and (self._tick_symbols or self._tick_markets):
                 log.info(
-                    "已向数据源同步历史 tick 订阅: symbols=%s markets=%s",
+                    "已向数据源同步 tick 订阅: symbols=%s markets=%s mode=%s",
                     list(self._tick_symbols),
                     list(self._tick_markets),
+                    self.config.tick_dispatch_mode,
                 )
-        except Exception as exc:
+        except Exception:
             log.warning("同步数据源 tick 订阅失败", exc_info=True)
+
+    def _start_serial_tick_runtime(self) -> None:
+        """初始化并启动高频串行 Tick 调度器及解耦订单/到期撤单管理器。
+
+        Side Effects:
+            创建 LiveTickOrderManager 和 SerialTickDispatcher 并启动专属单消费者线程。
+        """
+
+        if self._tick_order_manager is None:
+            self._tick_order_manager = LiveTickOrderManager(
+                self,
+                poll_interval_seconds=self.config.tick_cancel_poll_interval_seconds,
+            )
+        if self._serial_tick_dispatcher is None:
+            self._serial_tick_dispatcher = SerialTickDispatcher(
+                on_tick=self._dispatch_serial_tick,
+                on_resync=self._handle_serial_tick_resync,
+                on_fatal_error=self._on_serial_tick_fatal_error,
+                maxsize=self.config.tick_queue_maxsize,
+                reconnect_delay_seconds=self.config.tick_reconnect_delay_seconds,
+                raw_depth_size_unit=self.config.tick_depth_size_unit,
+                fail_on_tick_error=self.config.fail_on_tick_error,
+            )
+        self._serial_tick_dispatcher.start()
+
+    def _on_serial_tick_fatal_error(self, exc: BaseException) -> None:
+        """在串行 Tick 回调发生致命错误时安全唤醒事件循环停止引擎。
+
+        Args:
+            exc: 导致中止的异常对象。
+        """
+
+        _ = exc
+        loop = self._loop
+        stop_event = self._stop_event
+        if loop is not None and loop.is_running() and stop_event is not None:
+            loop.call_soon_threadsafe(stop_event.set)
+
+    def _dispatch_serial_tick(self, tick: LiveTick) -> None:
+        """在专属单消费者线程内同步执行一帧 handle_tick，并在返回后非阻塞派发新订单。
+
+        Args:
+            tick: 标准化后的 LiveTick 对象。
+
+        Side Effects:
+            更新最新 Tick 缓存与上下文时刻，调用策略 ``handle_tick``，
+            并在回调返回后立即排空队列投递给独立异步执行通道。
+        """
+
+        if not self._market_callbacks_enabled or not self.handle_tick_func:
+            return
+        if tick.code:
+            self._latest_ticks[tick.code] = tick
+        self.context.previous_dt = self.context.current_dt
+        self.context.current_dt = tick.datetime
+
+        args = self._resolve_hook_args(self.handle_tick_func, (tick,))
+        self._in_serial_tick_callback = True
+        try:
+            result = self.handle_tick_func(*args)
+            if inspect.isawaitable(result):
+                loop = self._loop
+                if loop is not None and loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(result, loop)
+                    fut.result()
+        finally:
+            self._in_serial_tick_callback = False
+            if self.config.tick_order_async_dispatch and self._tick_order_manager is not None:
+                drained = _drain_order_queue()
+                if drained:
+                    self._tick_order_manager.enqueue_orders(drained)
+
+    def _close_tick_stream_quietly(self) -> None:
+        """退订并关闭当前行情推送流，吞掉退出清理阶段的非致命异常。"""
+
+        try:
+            provider = self._resolve_data_provider()
+        except Exception:
+            provider = None
+        if provider is None:
+            return
+        try:
+            unsub_ticks = getattr(provider, "unsubscribe_ticks", None)
+            if callable(unsub_ticks) and self._tick_symbols:
+                unsub_ticks(list(self._tick_symbols))
+        except Exception as exc:
+            log.debug(f"退订 tick 标的异常: {exc}")
+        try:
+            unsub_markets = getattr(provider, "unsubscribe_markets", None)
+            if callable(unsub_markets) and self._tick_markets:
+                unsub_markets(list(self._tick_markets))
+        except Exception as exc:
+            log.debug(f"退订市场 tick 异常: {exc}")
+        if self._owns_data_provider:
+            closer = getattr(provider, "close", None)
+            if callable(closer):
+                try:
+                    closer()
+                except Exception as exc:
+                    log.debug(f"关闭旧行情流异常: {exc}")
+
+    def _handle_serial_tick_resync(self, reason: str) -> None:
+        """处理断流、队满溢出或 resync_required：关闭旧流、通知策略并重新订阅。
+
+        Args:
+            reason: 触发重同步的原因。
+
+        Side Effects:
+            退订并关闭旧行情提供者；若提供 ``data_provider_factory`` 则重建新实例；
+            若策略定义了 ``on_tick_stream_resync`` 则在消费线程内同步通知后重新订阅。
+        """
+
+        self._close_tick_stream_quietly()
+        if self._data_provider_factory is not None:
+            self._data_provider = self._data_provider_factory()
+            self._owns_data_provider = True
+            if isinstance(self._data_provider, DataProvider):
+                set_data_provider(self._data_provider)
+                self._global_provider_overridden = True
+        if self.on_tick_stream_resync_func is not None:
+            args = self._resolve_hook_args(self.on_tick_stream_resync_func, (reason,))
+            result = self.on_tick_stream_resync_func(*args)
+            if inspect.isawaitable(result) and self._loop is not None and self._loop.is_running():
+                asyncio.run_coroutine_threadsafe(result, self._loop).result()
+        if self._tick_symbols or self._tick_markets:
+            self._sync_provider_subscription(initial=False)
+
+    def _recover_from_broker_ledger(self) -> BrokerLedgerSnapshot:
+        """从 Broker / 虚拟盘真实账本重建运行态（资金、持仓、可卖、在途与未知单、成交）。
+
+        Returns:
+            BrokerLedgerSnapshot: 包含完整权威账本事实的不可变恢复快照。
+
+        Side Effects:
+            以柜台快照原子刷新组合资金与持仓，重建 ``_orders`` / ``_broker_order_index``
+            与 ``_trades``，并将恢复视图挂载到 ``context.run_params["ledger_recovery"]``。
+        """
+
+        summary = self._safe_account_info()
+        if summary:
+            self._apply_account_snapshot(summary)
+
+        order_snapshots = self._sync_orders_from_broker(from_broker=True)
+        trade_snapshots = self._sync_trades_from_broker()
+        self._apply_trade_snapshots(trade_snapshots)
+
+        recovered_orders: List[Order] = []
+        open_orders: List[Order] = []
+        unknown_orders: List[Order] = []
+        open_states = {
+            OrderStatus.new.value,
+            "submitted",
+            OrderStatus.open.value,
+            OrderStatus.filling.value,
+            OrderStatus.canceling.value,
+        }
+
+        with self._state_lock:
+            for snap in order_snapshots or []:
+                if not isinstance(snap, dict):
+                    continue
+                broker_oid = snap.get("order_id") or snap.get("entrust_id")
+                if not broker_oid:
+                    continue
+                broker_oid_str = str(broker_oid)
+                mapped_oid = self._broker_order_index.get(broker_oid_str)
+                view = self._build_broker_order_view(snap, broker_oid_str, mapped_oid)
+                if view is None:
+                    continue
+                if mapped_oid is None:
+                    setattr(view, "_broker_order_id", broker_oid_str)
+                    self._orders[view.order_id] = view
+                    self._broker_order_index[broker_oid_str] = view.order_id
+                    stored = view
+                else:
+                    self._apply_order_snapshots([snap])
+                    stored = self._orders[mapped_oid]
+                recovered_orders.append(stored)
+                st_val = self._status_value(stored.status)
+                extra = getattr(stored, "extra", {}) or {}
+                if st_val in open_states:
+                    open_orders.append(stored)
+                if (
+                    extra.get("submission_state") == "unknown"
+                    or broker_oid_str.startswith("submit_unknown:")
+                    or (st_val == OrderStatus.new.value and not getattr(stored, "_broker_order_id", None))
+                ):
+                    unknown_orders.append(stored)
+
+            # 同时纳入尚未认领的本地未知提交委托。
+            for _, (pending_order, _, _) in self._pending_submissions.items():
+                if pending_order not in unknown_orders:
+                    unknown_orders.append(pending_order)
+                if pending_order not in open_orders:
+                    open_orders.append(pending_order)
+
+            target = self._portfolio_target()
+            positions_view: Dict[str, Dict[str, Any]] = {}
+            for sec, pos in target.positions.items():
+                positions_view[sec] = {
+                    "amount": int(getattr(pos, "total_amount", 0) or 0),
+                    "closeable_amount": int(getattr(pos, "closeable_amount", 0) or 0),
+                    "avg_cost": float(getattr(pos, "avg_cost", 0.0) or 0.0),
+                    "market_value": float(getattr(pos, "value", 0.0) or 0.0),
+                }
+            snapshot = BrokerLedgerSnapshot(
+                recovered_at=self._now(),
+                available_cash=float(getattr(target, "available_cash", 0.0) or 0.0),
+                total_value=float(getattr(target, "total_value", 0.0) or 0.0),
+                positions=positions_view,
+                orders=recovered_orders,
+                open_orders=open_orders,
+                unknown_orders=unknown_orders,
+                trades=list(self._trades.values()),
+            )
+            self._last_ledger_recovery = snapshot
+            self.context.run_params["ledger_recovery"] = snapshot
+            log.info(
+                "Broker 账本恢复完成: available_cash=%.2f, positions=%s, orders=%s, open=%s, unknown=%s, trades=%s",
+                snapshot.available_cash,
+                len(snapshot.positions),
+                len(snapshot.orders),
+                len(snapshot.open_orders),
+                len(snapshot.unknown_orders),
+                len(snapshot.trades),
+            )
+            return snapshot
+
+    async def recover_from_broker_ledger(self) -> BrokerLedgerSnapshot:
+        """异步触发一次 Broker 权威账本恢复，并在存在策略钩子时回调。
+
+        Returns:
+            BrokerLedgerSnapshot: 最新恢复快照。
+        """
+
+        snapshot = await asyncio.to_thread(self._recover_from_broker_ledger)
+        if self.on_broker_ledger_recovered_func is not None:
+            await self._call_hook(self.on_broker_ledger_recovered_func, snapshot)
+        return snapshot
 
     def _provider_tick_callback(self, data: Any) -> None:
         """
@@ -3978,12 +4714,15 @@ class LivePortfolioProxy:
         object.__setattr__(self, "_last_refresh", datetime.min)
 
     def _refresh_if_needed(self):
+        engine = object.__getattribute__(self, "_engine")
+        # 高频串行 Tick 回调期间直接读已同步内存视图，避免阻塞行情消费线程。
+        if getattr(engine, "_in_serial_tick_callback", False):
+            return
         last = object.__getattribute__(self, "_last_refresh")
         now = datetime.now()
         interval = object.__getattribute__(self, "_refresh_interval")
         if interval > 0 and (now - last).total_seconds() < interval:
             return
-        engine = object.__getattribute__(self, "_engine")
         engine.refresh_account_snapshot(force=True)
         object.__setattr__(self, "_last_refresh", now)
 
@@ -4024,8 +4763,14 @@ class TradingCalendarGuard:
     控制交易日启动行为：如果今天不是交易日则等待下次检查。
     """
 
-    def __init__(self, config: LiveConfig):
+    def __init__(
+        self,
+        config: LiveConfig,
+        *,
+        provider_getter: Optional[Callable[[], Any]] = None,
+    ):
         self.config = config
+        self._provider_getter = provider_getter
         self._next_check: Optional[datetime] = None
         self._confirmed_date: Optional[date] = None
         self._last_diag_log_time: Optional[datetime] = None
@@ -4057,9 +4802,17 @@ class TradingCalendarGuard:
     async def _is_trading_day(self, target: date) -> bool:
         query = f"{target}~{target}"
         try:
-            from bullet_trade.data.api import get_trade_days
+            provider = self._provider_getter() if callable(self._provider_getter) else None
+            if provider is not None and callable(getattr(provider, "get_trade_days", None)):
+                days = await asyncio.to_thread(
+                    provider.get_trade_days,
+                    start_date=str(target),
+                    end_date=str(target),
+                )
+            else:
+                from bullet_trade.data.api import get_trade_days
 
-            days = await asyncio.to_thread(get_trade_days, str(target), str(target))
+                days = await asyncio.to_thread(get_trade_days, str(target), str(target))
             if hasattr(days, "empty"):
                 result = not days.empty
                 if not result:

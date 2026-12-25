@@ -696,6 +696,26 @@ def cancel_order(order_or_id: Union[Order, str]) -> bool:
         if isinstance(order_or_id, Order)
         else str(order_or_id)
     )
+    if (
+        engine
+        and getattr(engine, "is_live", False)
+        and callable(getattr(engine, "is_serial_tick_mode", None))
+        and engine.is_serial_tick_mode()
+        and callable(getattr(engine, "cancel_live_order", None))
+    ):
+        with _order_queue_lock:
+            queue = _active_order_queue()
+            for idx, queued in list(enumerate(queue)):
+                if queued.order_id == target_id:
+                    queue.pop(idx)
+                    log.info(f"本地队列撤单成功: {target_id}")
+                    try:
+                        queued.status = OrderStatus.canceled
+                    except Exception:
+                        pass
+                    return True
+        return bool(engine.cancel_live_order(order_or_id))
+
     if getattr(engine, "defer_order_processing", False) and broker_id:
         raise RuntimeError("严格 checkpoint 模式拒绝直接撤销已提交 broker 的订单；" "请在受 checkpoint 保护的执行层处理撤单")
 
