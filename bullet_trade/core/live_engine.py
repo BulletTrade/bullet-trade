@@ -2910,29 +2910,40 @@ class LiveEngine:
     def _build_serial_status_handler(self) -> Callable[[Any], None]:
         """构造单次订阅会话的流状态回调包装器，屏蔽首包 SUBSCRIBED 误触发重同步。
 
+        仅过滤本会话首次 ``SUBSCRIBED``（且 ``connected`` 不为 False）自带的
+        ``resync_required=True``，允许此前正常的 ``CONNECTED`` 事件不误消耗过滤机会；
+        若在首包 ``SUBSCRIBED`` 前已出现真实断流或异常，则直接放行并置位。
+
         Returns:
             Callable[[Any], None]: 供推送型行情提供者注册的状态回调。
         """
 
         dispatcher = self._serial_tick_dispatcher
-        is_first_event = True
+        seen_subscribed = False
 
         def _handle_status(info: Any) -> None:
-            nonlocal is_first_event
-            first = is_first_event
-            is_first_event = False
+            nonlocal seen_subscribed
             if dispatcher is None:
                 return
-            if (
-                first
-                and isinstance(info, Mapping)
-                and str(info.get("code") or "").strip().upper() == "SUBSCRIBED"
-                and info.get("resync_required")
-            ):
-                normalized = dict(info)
-                normalized["resync_required"] = False
-                dispatcher.on_status(normalized)
-                return
+            if isinstance(info, Mapping):
+                code = str(info.get("code") or "").strip().upper()
+                connected_false = "connected" in info and info.get("connected") is False
+                disconnected = bool(info.get("disconnected")) or connected_false
+                if (
+                    not seen_subscribed
+                    and code == "SUBSCRIBED"
+                    and not disconnected
+                    and info.get("resync_required")
+                ):
+                    seen_subscribed = True
+                    normalized = dict(info)
+                    normalized["resync_required"] = False
+                    dispatcher.on_status(normalized)
+                    return
+                if code == "SUBSCRIBED" or disconnected or info.get("resync_required"):
+                    seen_subscribed = True
+            elif getattr(info, "resync_required", False):
+                seen_subscribed = True
             dispatcher.on_status(info)
 
         return _handle_status
@@ -2998,6 +3009,7 @@ class LiveEngine:
         )
         queue_ctx = _order_queue_scope() if use_async_orders else nullcontext()
         drained: List[Order] = []
+        callback_failed = False
         self._in_serial_tick_callback = True
         try:
             with queue_ctx:
@@ -3008,11 +3020,24 @@ class LiveEngine:
                         if loop is not None and loop.is_running():
                             fut = asyncio.run_coroutine_threadsafe(result, loop)
                             fut.result()
+                except BaseException:
+                    callback_failed = True
+                    raise
                 finally:
                     if use_async_orders:
                         drained = _drain_order_queue()
         finally:
             self._in_serial_tick_callback = False
+            if callback_failed and drained:
+                with self._state_lock:
+                    for aborted_order in drained:
+                        aborted_order.status = OrderStatus.rejected
+                        extra = getattr(aborted_order, "extra", None)
+                        if not isinstance(extra, dict):
+                            extra = {}
+                            aborted_order.extra = extra
+                        extra["reject_reason"] = "handle_tick_exception"
+                        extra["broker_called"] = False
         if drained and self._tick_order_manager is not None:
             self._tick_order_manager.enqueue_orders(drained)
 

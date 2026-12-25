@@ -1778,3 +1778,110 @@ def handle_tick(context, tick):
     asyncio.run(_run())
 
 
+def test_serial_status_handler_filters_initial_subscribed_after_connected_and_keeps_disconnect(
+    tmp_path: Path,
+):
+    """验证建连先收 CONNECTED 再收首包 SUBSCRIBED 仍正确过滤，且首包前断线立即触发重同步。"""
+
+    strategy = tmp_path / "status_seq.py"
+    strategy.write_text("def initialize(context):\n    pass\n", encoding="utf-8")
+    engine = LiveEngine(
+        strategy_file=strategy,
+        broker_factory=lambda: _SimulatedLiveBroker(),
+        live_config={
+            "runtime_dir": str(tmp_path / "rt_status_seq"),
+            "tick_dispatch_mode": "serial",
+            "recovery_mode": "broker_ledger",
+        },
+    )
+
+    events_seen: List[Dict[str, Any]] = []
+
+    class _StubDispatcher:
+        def on_status(self, info: Any) -> None:
+            events_seen.append(dict(info))
+
+    engine._serial_tick_dispatcher = _StubDispatcher()  # type: ignore[assignment]
+
+    # 场景 1: CONNECTED -> 首包 SUBSCRIBED(resync=True) -> 中盘 SUBSCRIBED(resync=True)
+    h1 = engine._build_serial_status_handler()
+    h1({"code": "CONNECTED", "connected": True, "resync_required": False})
+    h1({"code": "SUBSCRIBED", "connected": True, "resync_required": True})
+    h1({"code": "SUBSCRIBED", "connected": True, "resync_required": True, "reason": "gap"})
+    assert [e["resync_required"] for e in events_seen] == [False, False, True]
+
+    # 场景 2: 首包 SUBSCRIBED 之前先遇断线，必须立刻放行且后续 SUBSCRIBED 不再误过滤
+    events_seen.clear()
+    h2 = engine._build_serial_status_handler()
+    h2({"code": "DISCONNECTED", "connected": False, "resync_required": True})
+    h2({"code": "SUBSCRIBED", "connected": True, "resync_required": True})
+    assert [e["resync_required"] for e in events_seen] == [True, True]
+
+
+def test_serial_tick_exception_rejects_unsubmitted_orders_without_ghost_open_orders(
+    tmp_path: Path,
+):
+    """验证 handle_tick 下单后抛异常时：绝不发往 Broker 且订单显式置为 rejected，不留幽灵在途单。"""
+
+    provider = _PushTickProvider(trade_days=[date(2026, 12, 25)])
+    broker = _SimulatedLiveBroker(available_cash=100_000.0)
+    strategy = tmp_path / "order_then_boom.py"
+    strategy.write_text(
+        """
+from bullet_trade.core import api
+from bullet_trade.core.orders import LimitOrderStyle
+
+def initialize(context):
+    api.subscribe("510300.XSHG", "tick")
+
+def handle_tick(context, tick):
+    api.order("510300.XSHG", 1000, style=LimitOrderStyle(4.0))
+    raise RuntimeError("crash_before_setting_cancel_at")
+""",
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        engine = LiveEngine(
+            strategy_file=strategy,
+            broker_factory=lambda: broker,
+            data_provider=provider,
+            now_provider=lambda: datetime(2026, 12, 25, 9, 39, 0),
+            live_config={
+                "runtime_dir": str(tmp_path / "rt_ghost"),
+                "tick_dispatch_mode": "serial",
+                "recovery_mode": "broker_ledger",
+                "fail_on_tick_error": False,
+                "account_sync_enabled": False,
+                "order_sync_enabled": False,
+            },
+        )
+        task = asyncio.create_task(engine.start())
+        try:
+            for _ in range(100):
+                if provider.subscribed_event.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            provider.push_tick(
+                _make_raw_push_tick("510300.SH", datetime(2026, 12, 25, 9, 39, 0), last_price=4.0, ask1=4.0, bid1=3.999)
+            )
+            for _ in range(100):
+                if engine.get_tick_runtime_metrics().get("callback_errors", 0) >= 1:
+                    break
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.05)
+            assert len(broker.buy_calls) == 0
+            assert len(engine._orders) == 1
+            aborted = next(iter(engine._orders.values()))
+            assert aborted.status == OrderStatus.rejected
+            assert aborted.extra.get("reject_reason") == "handle_tick_exception"
+            assert aborted.extra.get("broker_called") is False
+            assert engine.get_open_orders() == {}
+        finally:
+            engine.request_stop()
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(_run())
+
+
+
