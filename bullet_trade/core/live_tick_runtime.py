@@ -1159,7 +1159,15 @@ class _TrackedTickOrder:
     cancel_sent: bool = False
     cancel_attempts: int = 0
     cancel_reason: Optional[str] = None
+    next_cancel_retry_mono: float = 0.0
+    cancel_exhausted_logged: bool = False
     done_event: Optional[asyncio.Event] = None
+
+
+MAX_CANCEL_RETRY_ATTEMPTS = 10
+CANCEL_RETRY_BASE_SECONDS = 0.5
+CANCEL_RETRY_MAX_SECONDS = 5.0
+CANCEL_ERROR_ESCALATION_ATTEMPTS = 3
 
 
 class LiveTickOrderManager:
@@ -1168,9 +1176,10 @@ class LiveTickOrderManager:
     职责:
         1. 接收 handle_tick 结束后排空的订单，在事件循环协程中异步执行，不阻塞行情消费；
         2. 发单前检查 tick_cancel_at，已过期或格式非法时直接作废拒绝、不调用 Broker；
-        3. 在途单到期未终态时自动向 Broker 发起撤单并持续跟踪至终态（filled/canceled/partly_canceled/rejected）；
-        4. 与 RemoteSubmissionUnknownError / 迟到委托认领完全兼容，绝不对未知单重发或编造撤单；
-        5. 支持策略通过 cancel_order 发起手动撤单（覆盖本地未提交、已知在途、未知待确认三种状态）。
+        3. 跟踪所有未终态订单（含无 tick_cancel_at 订单与未知态订单）至终态并同步结算，
+           对已终态订单立即同步账本，避免高频策略读到陈旧现金与可卖仓位；
+        4. 在途单到期或手动撤单时向 Broker 撤单，撤单失败时按指数退避重试并告警升级；
+        5. 与 RemoteSubmissionUnknownError / 迟到委托认领完全兼容，绝不对未知单重发或编造撤单。
     """
 
     def __init__(
@@ -1178,16 +1187,25 @@ class LiveTickOrderManager:
         engine: Any,
         *,
         poll_interval_seconds: float = 0.25,
+        max_cancel_attempts: int = MAX_CANCEL_RETRY_ATTEMPTS,
+        cancel_retry_base_seconds: float = CANCEL_RETRY_BASE_SECONDS,
+        cancel_retry_max_seconds: float = CANCEL_RETRY_MAX_SECONDS,
     ) -> None:
-        """绑定宿主 LiveEngine 与跟踪轮询间隔。
+        """绑定宿主 LiveEngine 与跟踪轮询/撤单退避参数。
 
         Args:
             engine: 宿主 LiveEngine 实例。
             poll_interval_seconds: 在途单状态轮询间隔（秒），下限 0.02 秒。
+            max_cancel_attempts: 单笔委托允许的最大撤单重试次数，下限 1 次。
+            cancel_retry_base_seconds: 撤单失败首次退避秒数。
+            cancel_retry_max_seconds: 撤单失败退避上限秒数。
         """
 
         self._engine = engine
         self._poll_interval = max(0.02, float(poll_interval_seconds))
+        self._max_cancel_attempts = max(1, int(max_cancel_attempts))
+        self._cancel_retry_base = max(0.01, float(cancel_retry_base_seconds))
+        self._cancel_retry_max = max(self._cancel_retry_base, float(cancel_retry_max_seconds))
         self._lock = threading.RLock()
         self._pending_local: Dict[str, Order] = {}
         self._canceled_before_submit: set[str] = set()
@@ -1439,35 +1457,36 @@ class LiveTickOrderManager:
                 self._reject_pre_submit(order, "tick_cancel_at_expired", cancel_reason="tick_cancel_at")
                 continue
 
+            post_sync = bool(getattr(self._engine.config, "tick_post_order_sync_enabled", False))
             submitted_ok = await self._engine._submit_single_live_order(
                 order,
-                post_sync=bool(getattr(self._engine.config, "tick_post_order_sync_enabled", False)),
+                post_sync=post_sync,
             )
             if not submitted_ok:
                 continue
 
-            is_unknown = (
-                isinstance(getattr(order, "extra", None), dict)
-                and order.extra.get("submission_state") == "unknown"
-            )
-            if not self._is_terminal(order) and (cancel_at is not None or is_unknown):
-                with self._lock:
-                    existing = self._tracked.get(order.order_id)
-                    if existing is None:
-                        tracked = _TrackedTickOrder(order=order, cancel_at=cancel_at)
-                        self._tracked[order.order_id] = tracked
-                        spawn = True
-                    else:
-                        if cancel_at is not None:
-                            existing.cancel_at = cancel_at
-                        tracked = existing
-                        spawn = False
-                if spawn:
-                    task = asyncio.create_task(self._watch_order(tracked))
-                    self._track_task(task)
+            if self._is_terminal(order):
+                if not post_sync and not self._stopping:
+                    await self._sync_terminal_settlement()
+                continue
+
+            with self._lock:
+                existing = self._tracked.get(order.order_id)
+                if existing is None:
+                    tracked = _TrackedTickOrder(order=order, cancel_at=cancel_at)
+                    self._tracked[order.order_id] = tracked
+                    spawn = True
+                else:
+                    if cancel_at is not None:
+                        existing.cancel_at = cancel_at
+                    tracked = existing
+                    spawn = False
+            if spawn:
+                task = asyncio.create_task(self._watch_order(tracked))
+                self._track_task(task)
 
     async def _watch_order(self, tracked: _TrackedTickOrder) -> None:
-        """持续监控单笔在途/未知订单：到期自动撤单并跟踪至终态后同步账本。
+        """持续监控单笔在途/未知订单：到期或手动撤单（失败指数退避重试）并跟踪至终态后同步账本。
 
         Args:
             tracked: 受跟踪订单上下文。
@@ -1495,20 +1514,48 @@ class LiveTickOrderManager:
                         broker_id = getattr(order, "_broker_order_id", None)
                         if self._is_terminal(order):
                             break
-                    if (
-                        broker_id
-                        and not tracked.cancel_sent
-                        and tracked.cancel_attempts < 3
-                        and not self._is_terminal(order)
-                    ):
-                        reason = tracked.cancel_reason or "tick_cancel_at"
-                        await self._issue_broker_cancel(tracked, str(broker_id), reason)
-                        await self._refresh_single_order_state(order)
-                        if self._is_terminal(order):
-                            break
+                    if broker_id and not tracked.cancel_sent and not self._is_terminal(order):
+                        if tracked.cancel_attempts < self._max_cancel_attempts:
+                            mono_now = time.monotonic()
+                            if mono_now >= tracked.next_cancel_retry_mono:
+                                reason = tracked.cancel_reason or "tick_cancel_at"
+                                await self._issue_broker_cancel(tracked, str(broker_id), reason)
+                                if not tracked.cancel_sent:
+                                    backoff = min(
+                                        self._cancel_retry_max,
+                                        self._cancel_retry_base
+                                        * (2 ** max(0, tracked.cancel_attempts - 1)),
+                                    )
+                                    tracked.next_cancel_retry_mono = time.monotonic() + backoff
+                                await self._refresh_single_order_state(order)
+                                if self._is_terminal(order):
+                                    break
+                        elif not tracked.cancel_exhausted_logged:
+                            tracked.cancel_exhausted_logged = True
+                            extra = getattr(order, "extra", None)
+                            if not isinstance(extra, dict):
+                                extra = {}
+                                order.extra = extra
+                            extra["cancel_retry_exhausted"] = True
+                            log.error(
+                                "高频实盘撤单重试耗尽，订单仍未终态 %s (local=%s, broker=%s, attempts=%d, status=%s)",
+                                order.security,
+                                order.order_id,
+                                broker_id,
+                                tracked.cancel_attempts,
+                                getattr(order, "status", None),
+                            )
 
                 sleep_seconds = self._poll_interval
                 if (
+                    due_for_cancel
+                    and not tracked.cancel_sent
+                    and tracked.cancel_attempts < self._max_cancel_attempts
+                    and tracked.next_cancel_retry_mono > 0.0
+                ):
+                    until_retry = tracked.next_cancel_retry_mono - time.monotonic()
+                    sleep_seconds = min(self._poll_interval, max(0.01, until_retry))
+                elif (
                     not tracked.cancel_sent
                     and not tracked.manual_cancel_requested
                     and tracked.cancel_at is not None
@@ -1601,22 +1648,53 @@ class LiveTickOrderManager:
                 order.extra = extra
             extra["cancel_reason"] = reason
             extra["auto_cancel_requested"] = reason == "tick_cancel_at"
+            extra["cancel_attempts"] = tracked.cancel_attempts
             if res and not self._is_terminal(order):
                 order.status = OrderStatus.canceling
-            log.info(
-                "高频实盘已发起撤单 %s (local=%s, broker=%s, reason=%s, accepted=%s)",
-                order.security,
-                order.order_id,
-                broker_id,
-                reason,
-                bool(res),
-            )
+            if res:
+                log.info(
+                    "高频实盘已发起撤单 %s (local=%s, broker=%s, reason=%s, attempt=%d, accepted=True)",
+                    order.security,
+                    order.order_id,
+                    broker_id,
+                    reason,
+                    tracked.cancel_attempts,
+                )
+            elif tracked.cancel_attempts >= CANCEL_ERROR_ESCALATION_ATTEMPTS:
+                log.error(
+                    "高频实盘连续撤单未受理 %s (local=%s, broker=%s, reason=%s, attempt=%d)",
+                    order.security,
+                    order.order_id,
+                    broker_id,
+                    reason,
+                    tracked.cancel_attempts,
+                )
+            else:
+                log.warning(
+                    "高频实盘撤单未受理，将退避重试 %s (local=%s, broker=%s, reason=%s, attempt=%d)",
+                    order.security,
+                    order.order_id,
+                    broker_id,
+                    reason,
+                    tracked.cancel_attempts,
+                )
         except Exception as exc:
-            log.warning(
-                "高频实盘撤单请求异常 %s (broker=%s, reason=%s): %s",
+            extra = getattr(order, "extra", None)
+            if not isinstance(extra, dict):
+                extra = {}
+                order.extra = extra
+            extra["cancel_attempts"] = tracked.cancel_attempts
+            log_fn = (
+                log.error
+                if tracked.cancel_attempts >= CANCEL_ERROR_ESCALATION_ATTEMPTS
+                else log.warning
+            )
+            log_fn(
+                "高频实盘撤单请求异常 %s (broker=%s, reason=%s, attempt=%d): %s",
                 order.security,
                 broker_id,
                 reason,
+                tracked.cancel_attempts,
                 exc,
             )
 

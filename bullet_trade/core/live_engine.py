@@ -122,6 +122,7 @@ from .orders import (
     _complete_order_batch,
     _drain_order_queue,
     _order_batch_scope,
+    _order_queue_scope,
     _OrderBatchContext,
     _reject_order_batch,
 )
@@ -2880,8 +2881,11 @@ class LiveEngine:
                 if self.handle_tick_func and hasattr(provider, "set_tick_callback"):
                     provider.set_tick_callback(self._serial_tick_dispatcher.enqueue)
                     self._provider_tick_callback_bound = True
-                if hasattr(provider, "set_status_callback"):
-                    provider.set_status_callback(self._serial_tick_dispatcher.on_status)
+                status_binder = getattr(provider, "set_status_callback", None)
+                if not callable(status_binder):
+                    status_binder = getattr(provider, "set_stream_status_callback", None)
+                if callable(status_binder):
+                    status_binder(self._build_serial_status_handler())
             elif self.handle_tick_func and hasattr(provider, "set_tick_callback"):
                 provider.set_tick_callback(self._provider_tick_callback)  # type: ignore[attr-defined]
                 self._provider_tick_callback_bound = True
@@ -2902,6 +2906,36 @@ class LiveEngine:
                 )
         except Exception:
             log.warning("同步数据源 tick 订阅失败", exc_info=True)
+
+    def _build_serial_status_handler(self) -> Callable[[Any], None]:
+        """构造单次订阅会话的流状态回调包装器，屏蔽首包 SUBSCRIBED 误触发重同步。
+
+        Returns:
+            Callable[[Any], None]: 供推送型行情提供者注册的状态回调。
+        """
+
+        dispatcher = self._serial_tick_dispatcher
+        is_first_event = True
+
+        def _handle_status(info: Any) -> None:
+            nonlocal is_first_event
+            first = is_first_event
+            is_first_event = False
+            if dispatcher is None:
+                return
+            if (
+                first
+                and isinstance(info, Mapping)
+                and str(info.get("code") or "").strip().upper() == "SUBSCRIBED"
+                and info.get("resync_required")
+            ):
+                normalized = dict(info)
+                normalized["resync_required"] = False
+                dispatcher.on_status(normalized)
+                return
+            dispatcher.on_status(info)
+
+        return _handle_status
 
     def _start_serial_tick_runtime(self) -> None:
         """初始化并启动高频串行 Tick 调度器及解耦订单/到期撤单管理器。
@@ -2959,20 +2993,28 @@ class LiveEngine:
         self.context.current_dt = tick.datetime
 
         args = self._resolve_hook_args(self.handle_tick_func, (tick,))
+        use_async_orders = bool(
+            self.config.tick_order_async_dispatch and self._tick_order_manager is not None
+        )
+        queue_ctx = _order_queue_scope() if use_async_orders else nullcontext()
+        drained: List[Order] = []
         self._in_serial_tick_callback = True
         try:
-            result = self.handle_tick_func(*args)
-            if inspect.isawaitable(result):
-                loop = self._loop
-                if loop is not None and loop.is_running():
-                    fut = asyncio.run_coroutine_threadsafe(result, loop)
-                    fut.result()
+            with queue_ctx:
+                try:
+                    result = self.handle_tick_func(*args)
+                    if inspect.isawaitable(result):
+                        loop = self._loop
+                        if loop is not None and loop.is_running():
+                            fut = asyncio.run_coroutine_threadsafe(result, loop)
+                            fut.result()
+                finally:
+                    if use_async_orders:
+                        drained = _drain_order_queue()
         finally:
             self._in_serial_tick_callback = False
-            if self.config.tick_order_async_dispatch and self._tick_order_manager is not None:
-                drained = _drain_order_queue()
-                if drained:
-                    self._tick_order_manager.enqueue_orders(drained)
+        if drained and self._tick_order_manager is not None:
+            self._tick_order_manager.enqueue_orders(drained)
 
     def _close_tick_stream_quietly(self) -> None:
         """退订并关闭当前行情推送流，吞掉退出清理阶段的非致命异常。"""

@@ -1401,3 +1401,380 @@ def test_serial_tick_dispatcher_latency_budget_under_1ms():
     assert snap["frames_processed"] == total
     assert snap["compute_ms"]["p99"] < 1.0
 
+
+class _StreamStatusOnlyProvider(_PushTickProvider):
+    """仅提供 set_stream_status_callback 且首包带 SUBSCRIBED+resync_required 的行情源。"""
+
+    set_status_callback = None  # 屏蔽基类名称，强制走 set_stream_status_callback 兼容路径
+
+    def __init__(self, trade_days: Optional[List[date]] = None) -> None:
+        super().__init__(trade_days=trade_days)
+        self.stream_status_bound = False
+        self.subscribe_count = 0
+
+    def set_stream_status_callback(self, callback: Any) -> None:
+        self.stream_status_bound = True
+        self.status_callback = callback
+
+    def subscribe_ticks(self, symbols: List[str]) -> None:
+        self.subscribe_count += 1
+        super().subscribe_ticks(symbols)
+        # 模拟首包建连确认自带 resync_required=True，不应触发自重订死循环。
+        if self.status_callback:
+            self.status_callback({"code": "SUBSCRIBED", "resync_required": True})
+
+
+def test_live_engine_stream_status_callback_fallback_and_initial_subscribed_filter(tmp_path: Path):
+    """验证串行模式兼容 set_stream_status_callback，过滤首包 SUBSCRIBED 且后续断流仍触发重同步。"""
+
+    provider = _StreamStatusOnlyProvider(trade_days=[date(2026, 12, 25)])
+    broker = _SimulatedLiveBroker(available_cash=100_000.0)
+    resync_reasons: List[str] = []
+    strategy = tmp_path / "stream_status_fallback.py"
+    strategy.write_text(
+        """
+from bullet_trade.core import api
+
+def initialize(context):
+    api.subscribe("510300.XSHG", "tick")
+    api.g.reasons = []
+
+def handle_tick(context, tick):
+    api.g.last_px = tick.current
+
+def on_tick_stream_resync(context, reason):
+    api.g.reasons.append(reason)
+""",
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        engine = LiveEngine(
+            strategy_file=strategy,
+            broker_factory=lambda: broker,
+            data_provider=provider,
+            now_provider=lambda: datetime(2026, 12, 25, 9, 30, 5),
+            live_config={
+                "runtime_dir": str(tmp_path / "rt_stream_cb"),
+                "tick_dispatch_mode": "serial",
+                "recovery_mode": "broker_ledger",
+                "tick_reconnect_delay_seconds": 0.02,
+                "account_sync_enabled": False,
+                "order_sync_enabled": False,
+            },
+        )
+        task = asyncio.create_task(engine.start())
+        try:
+            for _ in range(100):
+                if provider.subscribed_event.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            assert provider.stream_status_bound is True
+            # 首包 SUBSCRIBED+resync_required 不应触发任何重订
+            await asyncio.sleep(0.06)
+            assert engine.get_tick_runtime_metrics()["resync_count"] == 0
+            assert provider.subscribe_count == 1
+
+            # 后续真实断流事件必须正常触发重订
+            provider.push_status({"code": "SUBSCRIBED", "resync_required": True, "reason": "mid_session_gap"})
+            for _ in range(100):
+                if engine.get_tick_runtime_metrics()["resync_count"] >= 1 and provider.subscribe_count >= 2:
+                    break
+                await asyncio.sleep(0.02)
+            assert engine.get_tick_runtime_metrics()["resync_count"] >= 1
+            assert provider.subscribe_count >= 2
+            from bullet_trade.core import api as _api
+
+            resync_reasons.extend(getattr(_api.g, "reasons", None) or [])
+        finally:
+            engine.request_stop()
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(_run())
+    assert "mid_session_gap" in resync_reasons
+
+
+def test_live_tick_order_manager_syncs_settlement_without_cancel_at_and_on_immediate_fill(
+    tmp_path: Path,
+):
+    """验证无 tick_cancel_at 的在途单及提交瞬间即成交的订单均会触发终态账本与持仓同步。"""
+
+    now_box = [datetime(2026, 12, 25, 9, 36, 0)]
+    provider = _PushTickProvider(trade_days=[date(2026, 12, 25)])
+    broker = _SimulatedLiveBroker(available_cash=100_000.0)
+    strategy = tmp_path / "no_cancel_at_settlement.py"
+    strategy.write_text(
+        """
+from bullet_trade.core import api
+from bullet_trade.core.orders import LimitOrderStyle
+
+def initialize(context):
+    api.subscribe("510300.XSHG", "tick")
+
+def handle_tick(context, tick):
+    seq = tick.extra["raw"]["seq"]
+    if seq == 1:
+        # 不设置 tick_cancel_at 的普通限价单，稍后在柜台成交
+        api.order("510300.XSHG", 1000, style=LimitOrderStyle(4.0))
+    elif seq == 2:
+        # 第二笔在提交瞬间立即终态成交
+        api.order("510300.XSHG", 500, style=LimitOrderStyle(4.0))
+""",
+        encoding="utf-8",
+    )
+
+    def _manual_fill_open_order(oid: str, price: float) -> None:
+        with broker._lock:
+            row = broker._orders[oid]
+            amt = int(row["amount"])
+            row["status"] = "filled"
+            row["filled"] = amt
+            broker.available_cash -= amt * price
+            prev = broker._positions.get(row["security"])
+            new_amt = (int(prev["amount"]) if prev else 0) + amt
+            broker._positions[row["security"]] = {
+                "security": row["security"],
+                "amount": new_amt,
+                "closeable_amount": new_amt,
+                "avg_cost": price,
+                "current_price": price,
+                "market_value": new_amt * price,
+            }
+            broker._trades.append(
+                {
+                    "trade_id": f"TRD-{oid}",
+                    "order_id": oid,
+                    "security": row["security"],
+                    "amount": amt,
+                    "price": price,
+                    "time": now_box[0],
+                }
+            )
+
+    async def _run() -> None:
+        engine = LiveEngine(
+            strategy_file=strategy,
+            broker_factory=lambda: broker,
+            data_provider=provider,
+            now_provider=lambda: now_box[0],
+            live_config={
+                "runtime_dir": str(tmp_path / "rt_settle"),
+                "tick_dispatch_mode": "serial",
+                "recovery_mode": "broker_ledger",
+                "tick_cancel_poll_interval_seconds": 0.02,
+                "tick_post_order_sync_enabled": False,
+                "account_sync_enabled": False,
+                "order_sync_enabled": False,
+            },
+        )
+        task = asyncio.create_task(engine.start())
+        try:
+            for _ in range(100):
+                if provider.subscribed_event.is_set():
+                    break
+                await asyncio.sleep(0.02)
+
+            # 1) 无 tick_cancel_at 在途单成交后，必须自动触发终态账本同步
+            p1 = _make_raw_push_tick("510300.SH", now_box[0], last_price=4.0, ask1=4.0, bid1=3.999)
+            p1["raw"]["seq"] = 1
+            provider.push_tick(p1)
+            for _ in range(100):
+                if len(broker._orders) == 1:
+                    break
+                await asyncio.sleep(0.02)
+            first_oid = next(iter(broker._orders.keys()))
+            _manual_fill_open_order(first_oid, price=4.0)
+            for _ in range(100):
+                pos = engine._portfolio.positions.get("510300.XSHG")
+                if pos is not None and pos.total_amount == 1000:
+                    break
+                await asyncio.sleep(0.02)
+            assert engine._portfolio.positions["510300.XSHG"].total_amount == 1000
+            assert engine._portfolio.available_cash == pytest.approx(96_000.0)
+
+            # 2) 提交返回时订单已立即可见为 filled 终态，也必须立刻同步账本
+            orig_buy = broker.buy
+
+            async def _instant_fill_buy(security, amount, price=None, **kwargs):
+                oid = await orig_buy(security, amount, price=price, **kwargs)
+                _manual_fill_open_order(oid, price=4.0)
+                with engine._state_lock:
+                    for ord_obj in engine._orders.values():
+                        if ord_obj.security == security and ord_obj.amount == amount:
+                            ord_obj.status = OrderStatus.filled
+                            ord_obj.filled = amount
+                return oid
+
+            broker.buy = _instant_fill_buy  # type: ignore[assignment]
+            p2 = _make_raw_push_tick("510300.SH", now_box[0], last_price=4.0, ask1=4.0, bid1=3.999)
+            p2["raw"]["seq"] = 2
+            provider.push_tick(p2)
+            for _ in range(100):
+                pos = engine._portfolio.positions.get("510300.XSHG")
+                if pos is not None and pos.total_amount == 1500:
+                    break
+                await asyncio.sleep(0.02)
+            assert engine._portfolio.positions["510300.XSHG"].total_amount == 1500
+            assert engine._portfolio.available_cash == pytest.approx(94_000.0)
+        finally:
+            engine.request_stop()
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(_run())
+
+
+def test_serial_tick_dispatch_isolates_order_queue_from_global_thread(tmp_path: Path):
+    """验证串行 Tick 线程使用 _order_queue_scope 隔离下单，不会吞走主线程全局队列订单。"""
+
+    from bullet_trade.core.orders import LimitOrderStyle as _LimitOrderStyle
+    from bullet_trade.core.orders import _drain_order_queue, order as _create_order
+
+    provider = _PushTickProvider(trade_days=[date(2026, 12, 25)])
+    broker = _SimulatedLiveBroker(available_cash=100_000.0)
+    strategy = tmp_path / "isolated_queue.py"
+    strategy.write_text(
+        """
+from bullet_trade.core import api
+from bullet_trade.core.orders import LimitOrderStyle
+
+def initialize(context):
+    api.subscribe("510300.XSHG", "tick")
+
+def handle_tick(context, tick):
+    api.order("510300.XSHG", 200, style=LimitOrderStyle(4.0))
+""",
+        encoding="utf-8",
+    )
+
+    _drain_order_queue()
+    try:
+        engine = LiveEngine(
+            strategy_file=strategy,
+            broker_factory=lambda: broker,
+            data_provider=provider,
+            now_provider=lambda: datetime(2026, 12, 25, 9, 37, 0),
+            live_config={
+                "runtime_dir": str(tmp_path / "rt_iso"),
+                "tick_dispatch_mode": "serial",
+                "recovery_mode": "broker_ledger",
+                "account_sync_enabled": False,
+                "order_sync_enabled": False,
+            },
+        )
+        enqueued: List[Any] = []
+
+        class _CaptureManager:
+            def enqueue_orders(self, orders: Any) -> None:
+                enqueued.extend(orders)
+
+        engine._market_callbacks_enabled = True
+        engine._tick_order_manager = _CaptureManager()  # type: ignore[assignment]
+        engine.handle_tick_func = lambda ctx, tick: _create_order(
+            "510300.XSHG", 200, style=_LimitOrderStyle(4.0)
+        )
+
+        # 模拟主线程调度回调在全局队列留有一笔订单，Tick 线程串行派发绝不得误抽走它
+        main_order = _create_order("510500.XSHG", 300, style=_LimitOrderStyle(5.0))
+        assert main_order is not None
+
+        tick = normalize_live_tick(
+            _make_raw_push_tick("510300.SH", datetime(2026, 12, 25, 9, 37, 0), last_price=4.0, ask1=4.0, bid1=3.999)
+        )
+        worker = threading.Thread(target=engine._dispatch_serial_tick, args=(tick,))
+        worker.start()
+        worker.join(timeout=3.0)
+        assert not worker.is_alive()
+
+        assert [o.security for o in enqueued] == ["510300.XSHG"]
+        remained = _drain_order_queue()
+        assert [o.security for o in remained] == ["510500.XSHG"]
+    finally:
+        _drain_order_queue()
+
+
+def test_live_tick_cancel_retries_with_backoff_beyond_three_failures(tmp_path: Path):
+    """验证撤单前 3 次失败后按指数退避继续重试直至成功，避免静默悬单至收盘。"""
+
+    now_box = [datetime(2026, 12, 25, 9, 38, 0)]
+    provider = _PushTickProvider(trade_days=[date(2026, 12, 25)])
+    broker = _SimulatedLiveBroker(available_cash=100_000.0)
+    cancel_tries = [0]
+    orig_cancel = broker.cancel_order
+
+    async def _flaky_cancel(order_id: str) -> bool:
+        cancel_tries[0] += 1
+        if cancel_tries[0] <= 3:
+            raise ConnectionError("transient_gateway_blip")
+        return await orig_cancel(order_id)
+
+    broker.cancel_order = _flaky_cancel  # type: ignore[assignment]
+    strategy = tmp_path / "retry_cancel.py"
+    strategy.write_text(
+        """
+from datetime import timedelta
+from bullet_trade.core import api
+from bullet_trade.core.orders import LimitOrderStyle
+
+def initialize(context):
+    api.subscribe("510300.XSHG", "tick")
+
+def handle_tick(context, tick):
+    if not getattr(api.g, "sent", False):
+        api.g.sent = True
+        o = api.order("510300.XSHG", 1000, style=LimitOrderStyle(4.0))
+        o.extra["tick_cancel_at"] = (context.current_dt + timedelta(milliseconds=60)).isoformat()
+""",
+        encoding="utf-8",
+    )
+
+    async def _run() -> None:
+        engine = LiveEngine(
+            strategy_file=strategy,
+            broker_factory=lambda: broker,
+            data_provider=provider,
+            now_provider=lambda: now_box[0],
+            live_config={
+                "runtime_dir": str(tmp_path / "rt_retry"),
+                "tick_dispatch_mode": "serial",
+                "recovery_mode": "broker_ledger",
+                "tick_cancel_poll_interval_seconds": 0.02,
+                "account_sync_enabled": False,
+                "order_sync_enabled": False,
+            },
+        )
+        task = asyncio.create_task(engine.start())
+        try:
+            for _ in range(100):
+                if provider.subscribed_event.is_set():
+                    break
+                await asyncio.sleep(0.02)
+            # 缩短测试退避基准以便快速验证第 4 次成功撤单
+            engine._tick_order_manager._cancel_retry_base = 0.02
+            engine._tick_order_manager._cancel_retry_max = 0.05
+
+            provider.push_tick(
+                _make_raw_push_tick("510300.SH", now_box[0], last_price=4.0, ask1=4.0, bid1=3.999)
+            )
+            for _ in range(100):
+                if len(broker.buy_calls) == 1:
+                    break
+                await asyncio.sleep(0.02)
+
+            now_box[0] = now_box[0] + timedelta(seconds=1)
+            for _ in range(150):
+                orders = list(engine._orders.values())
+                if orders and orders[0].status == OrderStatus.canceled:
+                    break
+                await asyncio.sleep(0.02)
+
+            order = list(engine._orders.values())[0]
+            assert cancel_tries[0] == 4
+            assert order.status == OrderStatus.canceled
+            assert order.extra.get("cancel_attempts") == 4
+        finally:
+            engine.request_stop()
+            await asyncio.wait_for(task, timeout=3.0)
+
+    asyncio.run(_run())
+
+
