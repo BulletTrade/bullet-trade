@@ -10,9 +10,12 @@
 
 from __future__ import annotations
 
+import bisect
 import math
+import threading
+from collections import OrderedDict
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -23,6 +26,118 @@ __all__ = ["LocalBulletDataProvider"]
 DEFAULT_FIELDS = ["open", "close", "high", "low", "volume", "money"]
 PRICE_FIELDS = ["open", "close", "high", "low", "avg", "pre_close", "high_limit", "low_limit"]
 _SUPPORTED_EXTRAS = ("is_st", "display_name", "is_suspended")
+_CALENDAR_RANGE_CACHE_MAX = 16384
+_DAILY_BARS_CACHE_MAX = 2048
+_INTRADAY_DAY_CACHE_MAX = 2048
+_PREFLIGHT_DAY_CACHE_MAX = 4096
+_PREFLIGHT_EXACT_CACHE_MAX = 8192
+_FACTORS_CACHE_MAX = 2048
+_INTRADAY_CACHE_MAX_OPEN_DAYS = 5
+
+# A 股连续交易时段标准分钟 / 5 分钟结束时刻后缀（与 bullet_data.coverage.expected_trade_minutes 完全一致）
+_DAY_1M_SUFFIXES: Tuple[str, ...] = tuple(
+    [f" {h:02d}:{m:02d}:00" for h, m in ((9, x) for x in range(31, 60))]
+    + [f" {h:02d}:{m:02d}:00" for h, m in ((10, x) for x in range(0, 60))]
+    + [f" {h:02d}:{m:02d}:00" for h, m in ((11, x) for x in range(0, 31))]
+    + [f" {h:02d}:{m:02d}:00" for h, m in ((13, x) for x in range(1, 60))]
+    + [f" {h:02d}:{m:02d}:00" for h, m in ((14, x) for x in range(0, 60))]
+    + [" 15:00:00"]
+)
+_DAY_5M_SUFFIXES: Tuple[str, ...] = tuple(_DAY_1M_SUFFIXES[4::5])
+
+
+def _intraday_second_bounds(
+    start_dt: pd.Timestamp, end_dt: pd.Timestamp
+) -> Optional[Tuple[str, str]]:
+    """将含可选亚秒精度的闭区间 [start_dt, end_dt] 严格折算为整秒 bar 字符串边界。
+
+    参数:
+        start_dt: 查询起始时间（含）。
+        end_dt: 查询截止时间（含）。
+
+    返回:
+        Optional[Tuple[str, str]]: 等价的整秒 ``(start_str, end_str)``；若区间为空返回 None。
+    """
+    if start_dt > end_dt:
+        return None
+    eff_start = (
+        start_dt.floor("s") + pd.Timedelta(seconds=1)
+        if (start_dt.microsecond > 0 or start_dt.nanosecond > 0)
+        else start_dt
+    )
+    eff_end = end_dt.floor("s")
+    if eff_start > eff_end:
+        return None
+    return eff_start.strftime("%Y-%m-%d %H:%M:%S"), eff_end.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _expected_trade_slots_fast(
+    open_days: List[str],
+    start_dt: pd.Timestamp,
+    end_dt: pd.Timestamp,
+    suffixes: Tuple[str, ...],
+) -> List[str]:
+    """基于有序开市日与标准整秒时段后缀，以二分切片生成 [start_dt, end_dt] 内的时间槽。
+
+    参数:
+        open_days: 按升序排列的开市日字符串列表（YYYY-MM-DD），允许宽于 [start_dt, end_dt]。
+        start_dt: 查询起始时间（含）。
+        end_dt: 查询截止时间（含）。
+        suffixes: 单日升序时段后缀元组（如 1m 240 根或 5m 48 根）。
+
+    返回:
+        List[str]: 按时间升序排列的 ``YYYY-MM-DD HH:MM:SS`` 时间槽列表，无副作用。
+    """
+    if not open_days:
+        return []
+    bounds = _intraday_second_bounds(start_dt, end_dt)
+    if bounds is None:
+        return []
+    start_str, end_str = bounds
+    start_day, start_suffix = start_str[:10], start_str[10:]
+    end_day, end_suffix = end_str[:10], end_str[10:]
+    total = len(suffixes)
+    slots: List[str] = []
+    for day in open_days:
+        if day < start_day:
+            continue
+        if day > end_day:
+            break
+        lo = bisect.bisect_left(suffixes, start_suffix) if day == start_day else 0
+        hi = bisect.bisect_right(suffixes, end_suffix) if day == end_day else total
+        if lo < hi:
+            slots.extend(day + s for s in suffixes[lo:hi])
+    return slots
+
+
+def _expected_trade_1m_slots_fast(
+    open_days: List[str], start_dt: pd.Timestamp, end_dt: pd.Timestamp
+) -> List[str]:
+    """基于有序开市日与标准 240 根时段后缀，以二分切片生成 [start_dt, end_dt] 内的 1 分钟时间槽。"""
+    return _expected_trade_slots_fast(open_days, start_dt, end_dt, _DAY_1M_SUFFIXES)
+
+
+def _expected_trade_5m_slots_fast(
+    open_days: List[str], start_dt: pd.Timestamp, end_dt: pd.Timestamp
+) -> List[str]:
+    """基于有序开市日与标准 48 根 5m 时段后缀，以二分切片生成 [start_dt, end_dt] 内的 5 分钟时间槽。"""
+    return _expected_trade_slots_fast(open_days, start_dt, end_dt, _DAY_5M_SUFFIXES)
+
+
+def _lru_get(cache: OrderedDict, key: Any, default: Any = None) -> Any:
+    """从有界 LRU 字典读取并刷新热点顺序。"""
+    if key in cache:
+        cache.move_to_end(key)
+        return cache[key]
+    return default
+
+
+def _lru_put(cache: OrderedDict, key: Any, value: Any, max_size: int) -> None:
+    """向有界 LRU 字典写入并在超限时淘汰最久未使用条目。"""
+    cache[key] = value
+    cache.move_to_end(key)
+    while len(cache) > max_size:
+        cache.popitem(last=False)
 
 
 def _normalize_codes(security: Union[str, List[str], Tuple[str, ...]]) -> List[str]:
@@ -41,34 +156,6 @@ def _normalize_codes(security: Union[str, List[str], Tuple[str, ...]]) -> List[s
     if not codes or any(not isinstance(item, str) or not item.strip() for item in codes):
         raise ValueError("请指定证券代码")
     return [item.strip() for item in codes]
-
-
-def _expected_trade_5m_slots(
-    calendar: pd.DataFrame, start_dt: pd.Timestamp, end_dt: pd.Timestamp
-) -> List[str]:
-    """生成 A 股交易日历区间内的标准 5 分钟 bar 结束时间槽。
-
-    每日 48 根：上午 09:35..11:30（24 根），下午 13:05..15:00（24 根）。
-
-    Args:
-        calendar: 含 trade_date 与 is_open 列的交易日历表。
-        start_dt: 窗口开始时间（含）。
-        end_dt: 窗口结束时间（含）。
-
-    Returns:
-        List[str]: 按时间升序排列的 'YYYY-MM-DD HH:MM:SS' 字符串列表。
-    """
-    open_days = calendar.loc[calendar.is_open.astype(bool), "trade_date"].astype(str).tolist()
-    slots: List[str] = []
-    for day_str in open_days:
-        day_base = pd.Timestamp(day_str[:10])
-        for start_h, start_m, count_bars in ((9, 35, 24), (13, 5, 24)):
-            cursor = day_base + pd.Timedelta(hours=start_h, minutes=start_m)
-            for _ in range(count_bars):
-                if start_dt <= cursor <= end_dt:
-                    slots.append(cursor.strftime("%Y-%m-%d %H:%M:%S"))
-                cursor += pd.Timedelta(minutes=5)
-    return slots
 
 
 def _parse_datetime_series(values: Any) -> pd.Series:
@@ -198,6 +285,310 @@ class LocalBulletDataProvider(DataProvider):
         )
         self.manifest_id = self.local.resolved_manifest_id
         self._actions_by_code: Dict[str, List[Dict[str, Any]]] = {}
+        # 本实例固定绑定单一不可变 manifest_id，下列只读缓存严格限定在实例生命周期内且内存有界
+        self._cache_lock = threading.RLock()
+        self._calendar_all: Optional[pd.DataFrame] = None
+        self._calendar_dates: List[str] = []
+        self._calendar_open_days: List[str] = []
+        self._calendar_date_set: frozenset[str] = frozenset()
+        self._calendar_range_ok: OrderedDict[Tuple[str, str], bool] = OrderedDict()
+        self._master_all: Optional[pd.DataFrame] = None
+        self._daily_bars_cache: OrderedDict[Tuple[str, int], Tuple[pd.DataFrame, List[str]]] = (
+            OrderedDict()
+        )
+        self._intraday_day_cache: OrderedDict[
+            Tuple[str, str, str], Tuple[pd.DataFrame, List[str]]
+        ] = OrderedDict()
+        self._preflight_day_status: OrderedDict[
+            Tuple[str, str, str, bool, bool], bool
+        ] = OrderedDict()
+        self._preflight_exact_ok: OrderedDict[
+            Tuple[str, str, str, str, bool, bool], bool
+        ] = OrderedDict()
+        self._factors_cache: OrderedDict[
+            Tuple[str, str, str, str], Tuple[pd.DataFrame, str]
+        ] = OrderedDict()
+
+    def clear_cache(self) -> None:
+        """清空本实例内的全部只读查询、权益与预检缓存（不改变已绑定的 manifest_id）。"""
+        with self._cache_lock:
+            self._actions_by_code.clear()
+            self._calendar_all = None
+            self._calendar_dates = []
+            self._calendar_open_days = []
+            self._calendar_date_set = frozenset()
+            self._calendar_range_ok.clear()
+            self._master_all = None
+            self._daily_bars_cache.clear()
+            self._intraday_day_cache.clear()
+            self._preflight_day_status.clear()
+            self._preflight_exact_ok.clear()
+            self._factors_cache.clear()
+
+    def _load_calendar_all(self) -> pd.DataFrame:
+        """一次性读取并缓存固定 manifest 下的完整上海交易日历（锁内防惊群加载）。"""
+        with self._cache_lock:
+            if self._calendar_all is None:
+                frame = self.local.query(object_name="trade_calendar", filters={"market": "XSHG"})
+                if frame.empty or not {"trade_date", "is_open"}.issubset(frame.columns):
+                    self._missing("trade_calendar", "*", "", "", "MISSING_TRADE_CALENDAR")
+                frame = frame.sort_values("trade_date", kind="stable").reset_index(drop=True)
+                dates = frame["trade_date"].astype(str).tolist()
+                frame = frame.assign(trade_date=dates)
+                self._calendar_all = frame
+                self._calendar_dates = dates
+                self._calendar_open_days = frame.loc[
+                    frame.is_open.isin([True, 1]), "trade_date"
+                ].tolist()
+                self._calendar_date_set = frozenset(dates)
+            return self._calendar_all
+
+    def _calendar_bounds(self) -> Tuple[str, str]:
+        """在锁保护下返回固定版本交易日历的首尾日期字符串。"""
+        with self._cache_lock:
+            self._load_calendar_all()
+            return self._calendar_dates[0], self._calendar_dates[-1]
+
+    def _prior_open_day_on_or_before(self, ref_key: str) -> Tuple[bool, Optional[str]]:
+        """在锁保护下查找不晚于 ref_key 的交易日历记录及最近开市日。
+
+        参数:
+            ref_key: 参考日字符串（YYYY-MM-DD）。
+
+        返回:
+            Tuple[bool, Optional[str]]: ``(has_history, latest_open_day)``；无副作用。
+        """
+        with self._cache_lock:
+            cal_all = self._load_calendar_all()
+            hi_ref = bisect.bisect_right(self._calendar_dates, ref_key)
+            if hi_ref <= 0:
+                return False, None
+            history = cal_all.iloc[:hi_ref]
+            prior_days = history.loc[history.is_open.isin([True, 1]), "trade_date"]
+            if prior_days.empty:
+                return True, None
+            return True, str(prior_days.iloc[-1])
+
+    def _validate_calendar_range(self, first: pd.Timestamp, last: pd.Timestamp) -> Tuple[str, str]:
+        """校验 [first, last] 交易日历覆盖与开市状态有效性，通过后按区间缓存。"""
+        with self._cache_lock:
+            frame = self._load_calendar_all()
+            first_day = str(first.date())
+            last_day = str(last.date())
+            if first_day > last_day:
+                raise ValueError("开始日期不能晚于结束日期")
+            range_key = (first_day, last_day)
+            if _lru_get(self._calendar_range_ok, range_key) is not True:
+                expected = set(pd.bdate_range(first.normalize(), last.normalize()).strftime("%Y-%m-%d"))
+                missing = sorted(expected - self._calendar_date_set)
+                if missing:
+                    self._missing("trade_calendar", "*", missing[0], missing[-1], "MISSING_TRADE_CALENDAR")
+                lo = bisect.bisect_left(self._calendar_dates, first_day)
+                hi = bisect.bisect_right(self._calendar_dates, last_day)
+                flags = frame.iloc[lo:hi].is_open
+                if flags.isna().any() or not flags.isin([True, False, 0, 1]).all():
+                    self._missing("trade_calendar", "*", first_day, last_day, "UNKNOWN_OPEN_STATE")
+                _lru_put(self._calendar_range_ok, range_key, True, _CALENDAR_RANGE_CACHE_MAX)
+            return first_day, last_day
+
+    def _open_days_in_range(self, start: Any = None, end: Any = None) -> List[str]:
+        """返回已通过覆盖校验的 [start, end] 有序开市日列表副本。"""
+        with self._cache_lock:
+            self._load_calendar_all()
+            first = _timestamp(start) if start is not None else _timestamp(self._calendar_dates[0])
+            last = _timestamp(end) if end is not None else _timestamp(self._calendar_dates[-1])
+            first_day, last_day = self._validate_calendar_range(first, last)
+            lo = bisect.bisect_left(self._calendar_open_days, first_day)
+            hi = bisect.bisect_right(self._calendar_open_days, last_day)
+            return self._calendar_open_days[lo:hi]
+
+    def _query_bars_cached(
+        self,
+        *,
+        object_name: str,
+        time_column: str,
+        code: str,
+        start_ts: pd.Timestamp,
+        end_ts: pd.Timestamp,
+        open_days: List[str],
+        normalized: str,
+    ) -> pd.DataFrame:
+        """在固定不可变 manifest 下对日线（按标的-自然年分片）与短窗分钟线做只读有界缓存，严格按 [start_ts, end_ts] 切片。"""
+        if normalized == "1d":
+            start_day = str(start_ts.date())
+            end_day = str(end_ts.date())
+            if start_day > end_day:
+                return pd.DataFrame()
+            parts: List[pd.DataFrame] = []
+            empty_template: Optional[pd.DataFrame] = None
+            for year in range(start_ts.year, end_ts.year + 1):
+                key = (code, year)
+                with self._cache_lock:
+                    cached = _lru_get(self._daily_bars_cache, key)
+                if cached is None:
+                    raw = self.local.query(
+                        object_name="price_bars_1d",
+                        codes=[code],
+                        start=f"{year}-01-01",
+                        end=f"{year}-12-31",
+                    )
+                    if raw is not None and not raw.empty and time_column in raw:
+                        raw = raw.sort_values(time_column, kind="stable").reset_index(drop=True)
+                        times = raw[time_column].astype(str).tolist()
+                    else:
+                        raw = pd.DataFrame() if raw is None else raw
+                        times = []
+                    cached = (raw, times)
+                    with self._cache_lock:
+                        _lru_put(self._daily_bars_cache, key, cached, _DAILY_BARS_CACHE_MAX)
+                raw, times = cached
+                if empty_template is None and time_column in raw.columns:
+                    empty_template = raw.iloc[0:0]
+                if raw.empty or not times:
+                    continue
+                lo = bisect.bisect_left(times, start_day)
+                hi = bisect.bisect_right(times, end_day)
+                if lo < hi:
+                    parts.append(raw.iloc[lo:hi])
+            if not parts:
+                return empty_template.copy() if empty_template is not None else pd.DataFrame()
+            if len(parts) == 1:
+                return parts[0].copy()
+            return pd.concat(parts, ignore_index=True, sort=False)
+
+        if normalized in ("1m", "5m") and 1 <= len(open_days) <= _INTRADAY_CACHE_MAX_OPEN_DAYS:
+            bounds = _intraday_second_bounds(start_ts, end_ts)
+            if bounds is None:
+                return pd.DataFrame()
+            start_str, end_str = bounds
+            parts = []
+            empty_template = None
+            for day in open_days:
+                key = (object_name, code, day)
+                with self._cache_lock:
+                    cached = _lru_get(self._intraday_day_cache, key)
+                if cached is None:
+                    raw = self.local.query(
+                        object_name=object_name,
+                        codes=[code],
+                        start=day,
+                        end=day,
+                    )
+                    if raw is not None and not raw.empty and time_column in raw:
+                        raw = raw.sort_values(time_column, kind="stable").reset_index(drop=True)
+                        times = raw[time_column].astype(str).tolist()
+                    else:
+                        raw = pd.DataFrame() if raw is None else raw
+                        times = []
+                    cached = (raw, times)
+                    with self._cache_lock:
+                        _lru_put(self._intraday_day_cache, key, cached, _INTRADAY_DAY_CACHE_MAX)
+                raw, times = cached
+                if empty_template is None and time_column in raw.columns:
+                    empty_template = raw.iloc[0:0]
+                if raw.empty or not times:
+                    continue
+                lo = bisect.bisect_left(times, start_str)
+                hi = bisect.bisect_right(times, end_str)
+                if lo < hi:
+                    parts.append(raw.iloc[lo:hi])
+            if not parts:
+                return empty_template.copy() if empty_template is not None else pd.DataFrame()
+            if len(parts) == 1:
+                return parts[0].copy()
+            return pd.concat(parts, ignore_index=True, sort=False)
+
+        return self.local.query(
+            object_name=object_name,
+            codes=[code],
+            start=str(start_ts),
+            end=str(end_ts),
+        )
+
+    def _preflight_cached(
+        self,
+        *,
+        code: str,
+        start_slot: str,
+        end_slot: str,
+        frequency: str,
+        require_adjustment: bool,
+        ignore_unsupported: bool = False,
+    ) -> None:
+        """在固定不可变 manifest 下缓存已通过完整覆盖校验的预检结果，绝不放行或掩盖任何局部缺口。"""
+        from bullet_data.provider import LocalCoverageError
+
+        req_adj = bool(require_adjustment)
+        ignore_unsup = bool(ignore_unsupported)
+        day = start_slot[:10]
+        if end_slot[:10] == day and frequency in ("1d", "1m", "5m"):
+            day_key = (code, day, frequency, req_adj, ignore_unsup)
+            with self._cache_lock:
+                day_status = _lru_get(self._preflight_day_status, day_key)
+            if day_status is True:
+                return
+            if day_status is None:
+                # 仅当单日缓存行数达到完整交易日标准条数时，试探校验全天覆盖；若全天不完整则不报错，交由下方精确区间预检裁决
+                expected_day_rows = {"1d": 1, "5m": 48, "1m": 240}[frequency]
+                obj_name = {"1d": "price_bars_1d", "5m": "price_bars_5m", "1m": "price_bars_1m"}[
+                    frequency
+                ]
+                can_probe_full = False
+                if frequency == "1d":
+                    can_probe_full = True
+                else:
+                    with self._cache_lock:
+                        day_cached = _lru_get(self._intraday_day_cache, (obj_name, code, day))
+                    if day_cached is not None and len(day_cached[1]) >= expected_day_rows:
+                        can_probe_full = True
+                if can_probe_full:
+                    full_start = day if frequency == "1d" else f"{day} {'09:35:00' if frequency == '5m' else '09:31:00'}"
+                    full_end = day if frequency == "1d" else f"{day} 15:00:00"
+                    try:
+                        full_report = self.local.preflight(
+                            codes=[code],
+                            start=full_start,
+                            end=full_end,
+                            frequency=frequency,
+                            require_adjustment=req_adj,
+                        )
+                        is_ok = bool(full_report.complete)
+                        with self._cache_lock:
+                            _lru_put(self._preflight_day_status, day_key, is_ok, _PREFLIGHT_DAY_CACHE_MAX)
+                        if is_ok:
+                            return
+                        # 若本次请求的精确区间就是全天（例如 1d 单日或完整盘中区间），直接抛覆盖异常避免重复预检
+                        if full_start == start_slot and full_end == end_slot:
+                            raise LocalCoverageError(full_report)
+                    except (KeyError, ValueError, NotImplementedError):
+                        if ignore_unsup:
+                            with self._cache_lock:
+                                _lru_put(self._preflight_day_status, day_key, True, _PREFLIGHT_DAY_CACHE_MAX)
+                            return
+                        raise
+
+        exact_key = (code, start_slot, end_slot, frequency, req_adj, ignore_unsup)
+        with self._cache_lock:
+            if _lru_get(self._preflight_exact_ok, exact_key) is True:
+                return
+        try:
+            report = self.local.preflight(
+                codes=[code],
+                start=start_slot,
+                end=end_slot,
+                frequency=frequency,
+                require_adjustment=req_adj,
+            )
+        except (KeyError, ValueError, NotImplementedError):
+            if ignore_unsup:
+                with self._cache_lock:
+                    _lru_put(self._preflight_exact_ok, exact_key, True, _PREFLIGHT_EXACT_CACHE_MAX)
+                return
+            raise
+        if not report.complete:
+            raise LocalCoverageError(report)
+        with self._cache_lock:
+            _lru_put(self._preflight_exact_ok, exact_key, True, _PREFLIGHT_EXACT_CACHE_MAX)
 
     def _missing(self, object_name: str, code: str, start: str, end: str, reason: str) -> None:
         """输入对象/证券/区间/原因，抛结构化本地覆盖异常；不尝试其他数据源。"""
@@ -215,27 +606,14 @@ class LocalBulletDataProvider(DataProvider):
 
     def _calendar(self, start: Any = None, end: Any = None) -> pd.DataFrame:
         """输入上海交易日历的可选起止日，返回区间内排序后的日历副本。日期非法抛 ValueError，缺工作日记录或开市状态无效抛 LocalCoverageError。"""
-        frame = self.local.query(object_name="trade_calendar", filters={"market": "XSHG"})
-        if frame.empty or not {"trade_date", "is_open"}.issubset(frame.columns):
-            self._missing("trade_calendar", "*", "", "", "MISSING_TRADE_CALENDAR")
-        frame = frame.sort_values("trade_date").copy()
-        first = _timestamp(start) if start is not None else _timestamp(frame.trade_date.min())
-        last = _timestamp(end) if end is not None else _timestamp(frame.trade_date.max())
-        if first.normalize() > last.normalize():
-            raise ValueError("开始日期不能晚于结束日期")
-        expected = set(pd.bdate_range(first.normalize(), last.normalize()).strftime("%Y-%m-%d"))
-        actual = set(frame.trade_date.astype(str))
-        missing = sorted(expected - actual)
-        if missing:
-            self._missing("trade_calendar", "*", missing[0], missing[-1], "MISSING_TRADE_CALENDAR")
-        values = pd.to_datetime(frame.trade_date)
-        selected = frame[(values >= first.normalize()) & (values <= last.normalize())].copy()
-        flags = selected.is_open
-        if flags.isna().any() or not flags.isin([True, False, 0, 1]).all():
-            self._missing(
-                "trade_calendar", "*", str(first.date()), str(last.date()), "UNKNOWN_OPEN_STATE"
-            )
-        return selected
+        with self._cache_lock:
+            frame = self._load_calendar_all()
+            first = _timestamp(start) if start is not None else _timestamp(self._calendar_dates[0])
+            last = _timestamp(end) if end is not None else _timestamp(self._calendar_dates[-1])
+            first_day, last_day = self._validate_calendar_range(first, last)
+            lo = bisect.bisect_left(self._calendar_dates, first_day)
+            hi = bisect.bisect_right(self._calendar_dates, last_day)
+            return frame.iloc[lo:hi].copy()
 
     def get_trade_days(self, start_date=None, end_date=None, count=None) -> List[datetime]:
         """输入日期区间或条数，返回开市日；不足条数或日历缺口明确失败，无副作用。"""
@@ -252,8 +630,19 @@ class LocalBulletDataProvider(DataProvider):
 
     def _master(self, codes=None, date=None) -> pd.DataFrame:
         """输入可选证券与历史日期，返回主数据；不虚构上市日、名称或证券类型。"""
-        frame = self.local.query(object_name="instrument_master", codes=codes)
         required = {"canonical_code", "display_name", "security_type"}
+        with self._cache_lock:
+            if self._master_all is None:
+                raw = self.local.query(object_name="instrument_master")
+                if raw.empty or not required.issubset(raw.columns):
+                    self._missing(
+                        "instrument_master", ",".join(codes or ["*"]), "", "", "MISSING_INSTRUMENT_MASTER"
+                    )
+                self._master_all = raw.reset_index(drop=True)
+            frame = self._master_all
+        if codes is not None:
+            wanted = {str(item) for item in codes}
+            frame = frame[frame["canonical_code"].astype(str).isin(wanted)]
         if frame.empty or not required.issubset(frame.columns):
             self._missing(
                 "instrument_master", ",".join(codes or ["*"]), "", "", "MISSING_INSTRUMENT_MASTER"
@@ -344,10 +733,14 @@ class LocalBulletDataProvider(DataProvider):
                 str(end or ""),
                 "MISSING_CORPORATE_ACTIONS",
             )
-        if security not in self._actions_by_code:
-            self._actions_by_code[security] = self._read_dividend_events(security)
+        with self._cache_lock:
+            cached_actions = self._actions_by_code.get(security)
+        if cached_actions is None:
+            cached_actions = self._read_dividend_events(security)
+            with self._cache_lock:
+                self._actions_by_code[security] = cached_actions
         events = []
-        for event in self._actions_by_code[security]:
+        for event in cached_actions:
             day = event["date"]
             if (start is not None and day < start) or (end is not None and day > end):
                 continue
@@ -427,7 +820,6 @@ class LocalBulletDataProvider(DataProvider):
         参数非法抛 ValueError，缺行情、日历或因子覆盖抛 LocalCoverageError，不支持的频率或后复权抛 NotImplementedError。
         """
         from bullet_data.adjust import apply_adjustment, normalize_fq
-        from bullet_data.coverage import expected_trade_minutes
         from bullet_data.provider import LocalCoverageError
 
         count = _count(count)
@@ -455,37 +847,33 @@ class LocalBulletDataProvider(DataProvider):
         requested = list(fields) if fields is not None else list(DEFAULT_FIELDS)
         if not requested or any(not isinstance(field, str) for field in requested):
             raise ValueError("请指定有效行情字段")
-        calendar = self._calendar(start_date, end_date)
+        cal_first, cal_last = self._calendar_bounds()
         if end_date is None:
-            end_date = str(calendar.trade_date.max())
+            end_date = cal_last
         end = _timestamp(end_date)
         if normalized in ("1m", "5m") and isinstance(end_date, str) and len(end_date) == 10:
             end = end.normalize() + pd.Timedelta(hours=23, minutes=59, seconds=59)
-        start = (
-            _timestamp(start_date)
-            if start_date is not None
-            else _timestamp(calendar.trade_date.min())
-        )
-        open_days = calendar.loc[calendar.is_open.astype(bool), "trade_date"].tolist()
+        start = _timestamp(start_date) if start_date is not None else _timestamp(cal_first)
+        open_days = self._open_days_in_range(start_date, end_date)
         if count is not None and start_date is None and open_days:
             end_day_str = str(end.date())
-            upto_end = [day for day in open_days if day <= end_day_str]
-            if upto_end:
+            hi_end = bisect.bisect_right(open_days, end_day_str)
+            if hi_end > 0:
                 bars_per_day = {"1d": 1, "5m": 48, "1m": 240}[normalized]
                 base_days = math.ceil(count / bars_per_day) + 2
                 needed_days = base_days * 4 + 20 if skip_paused else base_days + 1
-                if needed_days < len(upto_end):
-                    start = _timestamp(upto_end[-needed_days])
-                    calendar = calendar.loc[calendar["trade_date"] >= str(start.date())].copy()
-                    open_days = [day for day in open_days if day >= str(start.date())]
+                if needed_days < hi_end:
+                    start_day_str = open_days[hi_end - needed_days]
+                    start = _timestamp(start_day_str)
+                    open_days = open_days[hi_end - needed_days:hi_end]
         if normalized == "1d":
             slots = open_days
             object_name, time_column = "price_bars_1d", "trade_date"
         elif normalized == "1m":
-            slots, _ = expected_trade_minutes(calendar, start_dt=str(start), end_dt=str(end))
+            slots = _expected_trade_1m_slots_fast(open_days, start, end)
             object_name, time_column = "price_bars_1m", "trade_time"
         else:
-            slots = _expected_trade_5m_slots(calendar, start, end)
+            slots = _expected_trade_5m_slots_fast(open_days, start, end)
             object_name, time_column = "price_bars_5m", "trade_time"
         needs_factors = bool(mode or "factor" in requested)
         resolve_factors = getattr(self.local, "resolve_adjustment_factors", None)
@@ -499,11 +887,14 @@ class LocalBulletDataProvider(DataProvider):
             aggregated_1m_slots: List[str] = []
             if normalized == "5m":
                 try:
-                    frame = self.local.query(
+                    frame = self._query_bars_cached(
                         object_name="price_bars_5m",
-                        codes=[code],
-                        start=str(start),
-                        end=str(end),
+                        time_column=time_column,
+                        code=code,
+                        start_ts=start,
+                        end_ts=end,
+                        open_days=open_days,
+                        normalized="5m",
                     )
                 except (KeyError, ValueError):
                     frame = pd.DataFrame()
@@ -515,15 +906,17 @@ class LocalBulletDataProvider(DataProvider):
                 missing_5m_slots = [slot for slot in slots if slot not in present_5m]
                 if missing_5m_slots:
                     # 原生 price_bars_5m 缺失全部或局部时间槽时，尝试从完整的 price_bars_1m 精确聚合补齐（原生 5m 优先）
-                    start_1m = (
-                        pd.Timestamp(missing_5m_slots[0]) - pd.Timedelta(minutes=4)
-                    ).strftime("%Y-%m-%d %H:%M:%S")
-                    end_1m = missing_5m_slots[-1]
-                    frame_1m = self.local.query(
+                    start_1m_ts = pd.Timestamp(missing_5m_slots[0]) - pd.Timedelta(minutes=4)
+                    end_1m_ts = pd.Timestamp(missing_5m_slots[-1])
+                    missing_days = sorted({slot[:10] for slot in missing_5m_slots})
+                    frame_1m = self._query_bars_cached(
                         object_name="price_bars_1m",
-                        codes=[code],
-                        start=start_1m,
-                        end=end_1m,
+                        time_column=time_column,
+                        code=code,
+                        start_ts=start_1m_ts,
+                        end_ts=end_1m_ts,
+                        open_days=missing_days,
+                        normalized="1m",
                     )
                     agg_frame = _aggregate_1m_to_5m(frame_1m, missing_5m_slots)
                     if not agg_frame.empty:
@@ -539,30 +932,32 @@ class LocalBulletDataProvider(DataProvider):
                                 .reset_index(drop=True)
                             )
             else:
-                frame = self.local.query(
+                frame = self._query_bars_cached(
                     object_name=object_name,
-                    codes=[code],
-                    start=str(start.date()) if normalized == "1d" else str(start),
-                    end=str(end.date()) if normalized == "1d" else str(end),
+                    time_column=time_column,
+                    code=code,
+                    start_ts=start,
+                    end_ts=end,
+                    open_days=open_days,
+                    normalized=normalized,
                 )
             if time_column not in frame:
                 self._missing(object_name, code, str(start), str(end), "MISSING_BARS")
             chosen = list(slots)
             if count is not None:
                 chosen = []
-                indexed = frame.set_index(time_column)
+                time_vals = frame[time_column].astype(str).tolist()
+                pos_map = {ts: idx for idx, ts in enumerate(time_vals)}
+                paused_vals = frame["paused"].tolist() if (skip_paused and "paused" in frame.columns) else None
                 for slot in reversed(slots):
-                    if slot not in indexed.index:
+                    row_idx = pos_map.get(slot)
+                    if row_idx is None:
                         self._missing(object_name, code, slot, slot, "MISSING_BAR")
-                    row = indexed.loc[slot]
                     if skip_paused:
-                        if (
-                            "paused" not in row
-                            or pd.isna(row["paused"])
-                            or row["paused"] not in (0, 1, True, False)
-                        ):
+                        pv = None if paused_vals is None else paused_vals[row_idx]
+                        if pv is None or pd.isna(pv) or pv not in (0, 1, True, False):
                             self._missing(object_name, code, slot, slot, "UNKNOWN_PAUSED_STATE")
-                        if bool(row["paused"]):
+                        if bool(pv):
                             continue
                     chosen.append(slot)
                     if len(chosen) == count:
@@ -576,15 +971,13 @@ class LocalBulletDataProvider(DataProvider):
                         first_1m = (pd.Timestamp(chosen[0]) - pd.Timedelta(minutes=4)).strftime(
                             "%Y-%m-%d %H:%M:%S"
                         )
-                        report = self.local.preflight(
-                            codes=[code],
-                            start=first_1m,
-                            end=chosen[-1],
+                        self._preflight_cached(
+                            code=code,
+                            start_slot=first_1m,
+                            end_slot=chosen[-1],
                             frequency="1m",
                             require_adjustment=needs_factors and not callable(resolve_factors),
                         )
-                        if not report.complete:
-                            raise LocalCoverageError(report)
                     else:
                         present = set(frame[time_column].astype(str))
                         missing_slots = [slot for slot in chosen if slot not in present]
@@ -597,29 +990,22 @@ class LocalBulletDataProvider(DataProvider):
                                 "MISSING_BAR",
                             )
                         if not aggregated_1m_slots:
-                            try:
-                                report = self.local.preflight(
-                                    codes=[code],
-                                    start=chosen[0],
-                                    end=chosen[-1],
-                                    frequency="5m",
-                                    require_adjustment=needs_factors and not callable(resolve_factors),
-                                )
-                                if not report.complete:
-                                    raise LocalCoverageError(report)
-                            except (KeyError, ValueError, NotImplementedError):
-                                # 兼容旧版 bullet_data.preflight 尚未注册 5m 频率，已校验全部时间槽覆盖
-                                pass
+                            self._preflight_cached(
+                                code=code,
+                                start_slot=chosen[0],
+                                end_slot=chosen[-1],
+                                frequency="5m",
+                                require_adjustment=needs_factors and not callable(resolve_factors),
+                                ignore_unsupported=True,
+                            )
                 else:
-                    report = self.local.preflight(
-                        codes=[code],
-                        start=chosen[0],
-                        end=chosen[-1],
+                    self._preflight_cached(
+                        code=code,
+                        start_slot=chosen[0],
+                        end_slot=chosen[-1],
                         frequency=normalized,
                         require_adjustment=needs_factors and not callable(resolve_factors),
                     )
-                    if not report.complete:
-                        raise LocalCoverageError(report)
             frame = frame[frame[time_column].isin(chosen)].copy()
             if skip_paused or not fill_paused or "paused" in requested:
                 if (
@@ -642,18 +1028,12 @@ class LocalBulletDataProvider(DataProvider):
                 ref_key = str(reference_day)
                 ref_start = first_day
                 if ref_key < first_day:
-                    history = self.local.query(
-                        object_name="trade_calendar", filters={"market": "XSHG"}, end=ref_key
-                    )
-                    if history.empty or not {"trade_date", "is_open"}.issubset(history.columns):
+                    has_history, latest_open = self._prior_open_day_on_or_before(ref_key)
+                    if not has_history:
                         self._missing(
                             "adjustment_factor", code, ref_key, ref_key, "MISSING_REFERENCE_FACTOR"
                         )
-                    prior_days = history.loc[history.is_open.isin([True, 1]), "trade_date"]
-                    if not prior_days.empty:
-                        ref_start = str(prior_days.max())
-                    else:
-                        ref_start = ref_key
+                    ref_start = latest_open if latest_open is not None else ref_key
                 ref_calendar = self._calendar(ref_start, max(ref_key, last_day))
                 ref_days = ref_calendar.loc[
                     ref_calendar.is_open.astype(bool) & (ref_calendar.trade_date <= ref_key),
@@ -664,6 +1044,7 @@ class LocalBulletDataProvider(DataProvider):
                         "adjustment_factor", code, ref_key, ref_key, "MISSING_REFERENCE_FACTOR"
                     )
                 ref_trade_day = str(ref_days.iloc[-1])
+                cache_factor_key: Optional[Tuple[str, str, str, str]] = None
                 # 单日前复权且参考日即当日、且未请求 factor 列时，复权比恒为 1.0，跳过全量派生复权开销
                 if (
                     mode == "pre"
@@ -674,22 +1055,29 @@ class LocalBulletDataProvider(DataProvider):
                     adjustment_sources.add("identity_same_day")
                     factors = None
                 elif callable(resolve_factors):
-                    try:
-                        factors, source = resolve_factors(
-                            code=code,
-                            start=first_day,
-                            end=last_day,
-                            reference_date=ref_trade_day,
-                            allow_derived=True,
-                        )
-                    except ValueError as exc:
-                        self._missing(
-                            "adjustment_factor",
-                            code,
-                            min(first_day, ref_trade_day),
-                            max(last_day, ref_trade_day),
-                            f"MISSING_ADJUSTMENT_FACTOR:{exc}",
-                        )
+                    fac_key = (code, first_day, last_day, ref_trade_day)
+                    with self._cache_lock:
+                        cached_fac = _lru_get(self._factors_cache, fac_key)
+                    if cached_fac is not None:
+                        factors, source = cached_fac[0].copy(), cached_fac[1]
+                    else:
+                        try:
+                            factors, source = resolve_factors(
+                                code=code,
+                                start=first_day,
+                                end=last_day,
+                                reference_date=ref_trade_day,
+                                allow_derived=True,
+                            )
+                        except ValueError as exc:
+                            self._missing(
+                                "adjustment_factor",
+                                code,
+                                min(first_day, ref_trade_day),
+                                max(last_day, ref_trade_day),
+                                f"MISSING_ADJUSTMENT_FACTOR:{exc}",
+                            )
+                        cache_factor_key = fac_key
                 else:
                     factors = self.local.query(
                         object_name="adjustment_factor", codes=[code],
@@ -718,6 +1106,14 @@ class LocalBulletDataProvider(DataProvider):
                         self._missing(
                             "adjustment_factor", code, first_day, last_day, "MISSING_ADJUSTMENT_FACTOR"
                         )
+                    if cache_factor_key is not None:
+                        with self._cache_lock:
+                            _lru_put(
+                                self._factors_cache,
+                                cache_factor_key,
+                                (factors.copy(), source),
+                                _FACTORS_CACHE_MAX,
+                            )
                     adjustment_sources.add(source)
                     if mode:
                         frame = apply_adjustment(
