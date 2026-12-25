@@ -222,7 +222,7 @@ def test_reference_after_query_window_applies_dividend(provider):
 
 
 def test_raw_price_is_unchanged_when_factor_requested(provider):
-    """输入未复权与 factor 组合，期望 close 仍为原始 10/9 元；无外部副作用。"""
+    """输入未复权与 factor 组合，期望 close 仍为原始 10/9 元且 factor 返回事件累计后复权因子；无外部副作用。"""
     result = provider.get_price(
         "000001.XSHE",
         start_date="2024-01-02",
@@ -231,7 +231,7 @@ def test_raw_price_is_unchanged_when_factor_requested(provider):
         fq=None,
     )
     assert result["close"].tolist() == pytest.approx([10.0, 9.0])
-    assert result["factor"].tolist() == [1.0, 1.0]
+    assert result["factor"].tolist() == pytest.approx([1.0, 10.0 / 9.0])
 
 
 def test_event_failure_is_not_no_dividend(provider):

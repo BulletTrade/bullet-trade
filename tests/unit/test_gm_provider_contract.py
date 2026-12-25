@@ -115,7 +115,9 @@ def test_all_price_fields_adjustments_and_reference_dates(
     size = int(frequency[:-1]) if minute else 1
     p = GmDataProvider({"client": Market(minute)})
     expected = []
-    for scale, factor in zip([1, 2], factors):
+    # fq=None/"none" 保持价格未复权（乘 1），同时按统一复权契约输出 GM 累计后复权因子 [2, 4]。
+    reported_factors = [2, 4] if (fq is None or str(fq).lower() == "none") else factors
+    for scale, factor, reported_factor in zip([1, 2], factors, reported_factors):
         count = 240 // size if minute else 1
         for i in range(count):
             previous = (18 if i == 0 or not minute else 20) / scale * factor
@@ -127,7 +129,7 @@ def test_all_price_fields_adjustments_and_reference_dates(
                     20 / scale * factor,
                     100 * scale / factor * size,
                     1900 * size,
-                    factor,
+                    reported_factor,
                     previous,
                     22 / scale * factor,
                     16 / scale * factor,

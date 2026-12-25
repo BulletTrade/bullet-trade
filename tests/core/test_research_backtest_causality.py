@@ -141,7 +141,7 @@ def _pub(pub: DatasetPublisher, name: str, rows: Sequence[Dict[str, Any]]) -> No
     pub.publish(PublishRequest(object_name=name, source_name="m1", sync_run_id=f"m1_{name}"), pd.DataFrame(rows))
 
 
-def _bar_1d(code: str, day: str, *, open_p: float = 10.0, low: float = 9.9, close: float = 10.1, vol: float = 20000.0, paused: bool = False, hi_lim: float = 11.0, lo_lim: float = 9.0) -> Dict[str, Any]:
+def _bar_1d(code: str, day: str, *, open_p: float = 10.0, low: float = 9.9, close: float = 10.1, vol: float = 20000.0, paused: bool = False, hi_lim: Optional[float] = 11.0, lo_lim: Optional[float] = 9.0) -> Dict[str, Any]:
     """构造单条合成日线记录。
 
     Args:
@@ -624,7 +624,7 @@ def test_ce4_t0_force_close_same_timestamp_other_symbol_and_single_recovery(tmp_
         [(idx, "index", "XSHG", "2005-01-01"), (etf, "fund", "XSHG", "2022-01-01")],
         [
             _bar_1d(etf, day, open_p=1.0, low=0.98, close=1.01, vol=1000000.0, hi_lim=1.1, lo_lim=0.9),
-            _bar_1d(idx, day, open_p=4000.0, low=3980.0, close=4020.0, vol=10000000.0, hi_lim=0.0, lo_lim=0.0),
+            _bar_1d(idx, day, open_p=4000.0, low=3980.0, close=4020.0, vol=10000000.0, hi_lim=None, lo_lim=None),
         ],
         ticks=[
             _tk(etf, "09:35:00", 1.000, 1.001, 5000.0, 1.000, 5000.0),
