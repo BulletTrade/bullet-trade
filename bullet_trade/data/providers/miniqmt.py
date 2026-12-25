@@ -806,6 +806,8 @@ class MiniQMTProvider(DataProvider):
 
         if fq in ("pre", "post"):
             df = self._adjust_with_events(xt, security, raw_df, fq, pre_factor_ref_date)
+        elif fields and "factor" in fields:
+            df = self._attach_event_cumulative_factor(xt, security, raw_df)
         else:
             df = raw_df
 
@@ -881,6 +883,8 @@ class MiniQMTProvider(DataProvider):
         raw_df = self._resample_minute_frame(raw_1m, minute_group)
         if fq in ("pre", "post"):
             df = self._adjust_with_events(xt, security, raw_df, fq, pre_factor_ref_date)
+        elif fields and "factor" in fields:
+            df = self._attach_event_cumulative_factor(xt, security, raw_df)
         else:
             df = raw_df
 
@@ -1785,8 +1789,26 @@ class MiniQMTProvider(DataProvider):
         df = raw_df.copy()
         for col in columns:
             df[col] = adjusted[col].mask(missing[col])
-        if "preClose" in df.columns:
-            df["preClose"] = (df["preClose"].astype(float) * adjusted["factor"]).round(decimals)
+        df["factor"] = adjusted["factor"]
+        for extra_price in ("preClose", "pre_close", "high_limit", "low_limit"):
+            if extra_price in df.columns:
+                df[extra_price] = (df[extra_price].astype(float) * adjusted["factor"]).round(
+                    decimals
+                )
+        return df
+
+    def _attach_event_cumulative_factor(
+        self,
+        xt: Any,
+        security: str,
+        raw_df: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """在 fq=None 且请求 factor 时，按事件派生单调递增累计后复权因子，不修改原始价格。"""
+        if raw_df.empty:
+            return raw_df
+        post_df = self._adjust_with_events(xt, security, raw_df, "post", None)
+        df = raw_df.copy()
+        df["factor"] = post_df["factor"]
         return df
 
     # ------------------------ 交易日/基础信息 ------------------------
@@ -2234,30 +2256,35 @@ class MiniQMTProvider(DataProvider):
         if df.empty:
             return []
 
-        # 判断证券类型：基金/ETF代码通常以5开头（如511880），股票为6位数字
+        # 判断证券类型：覆盖沪市 5xxxxx 与深市 15/16/18xxxx 场内基金/ETF
         code_only = security.split(".")[0] if "." in security else security
-        is_fund = code_only.startswith("5") and len(code_only) == 6
+        is_fund = code_only.startswith(("5", "15", "16", "18")) and len(code_only) == 6
 
         events: List[Dict[str, Any]] = []
         for _, row in df.iterrows():
             # xtquant 字段：interest(现金股利)、stockGift(送股)、stockBonus(转增)、allotNum(配股)
-            # 注意：QMT 返回的 interest 是"每1股"派息，需要乘以10转换为"每10股"口径
+            # 注意：配股属于付费认购，不能计入账户免费送转持仓倍数 scale_factor；
+            # 配股比例与配股价单独保留在 rights_issue_ratio / rights_issue_price 字段中。
             interest_raw = float(row.get("interest", 0.0) or 0.0)
             stock_gift_raw = float(row.get("stockGift", 0.0) or 0.0)
             stock_bonus_raw = float(row.get("stockBonus", 0.0) or 0.0)
             allot_num_raw = float(row.get("allotNum", 0.0) or 0.0)
+            allot_price_val = row.get("allotPrice")
+            allot_price_raw = (
+                float(allot_price_val)
+                if allot_price_val is not None and not pd.isna(allot_price_val)
+                else 0.0
+            )
+            scale = 1.0 + stock_gift_raw + stock_bonus_raw
 
             if is_fund:
                 # 基金/ETF：per_base=1，直接使用原始值（每1份派息）
                 per_base = 1
                 bonus_pre_tax = interest_raw
-                scale = 1.0 + stock_gift_raw + stock_bonus_raw + allot_num_raw
             else:
                 # 股票：per_base=10，需要将 QMT 的"每1股"口径乘以10转换为"每10股"
                 per_base = 10
                 bonus_pre_tax = interest_raw * 10.0
-                # 送股、转增、配股也是"每1股"，需要乘以10
-                scale = 1.0 + (stock_gift_raw + stock_bonus_raw + allot_num_raw) * 10.0 / 10.0
 
             events.append(
                 {
@@ -2267,6 +2294,8 @@ class MiniQMTProvider(DataProvider):
                     "scale_factor": float(scale),
                     "bonus_pre_tax": float(bonus_pre_tax),
                     "per_base": per_base,
+                    "rights_issue_ratio": float(allot_num_raw),
+                    "rights_issue_price": float(allot_price_raw),
                 }
             )
         self._adjustment_cache.put(key, events, request)

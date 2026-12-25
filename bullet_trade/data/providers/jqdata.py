@@ -372,8 +372,84 @@ class JQDataProvider(DataProvider):
             )
             return self._round_price_result(result, security) if fq == 'pre' else result
 
+        result = None
+        fq_is_none = fq is None or (isinstance(fq, str) and fq.lower() == 'none')
+        requested_list = (
+            [fields] if isinstance(fields, str) else list(fields) if fields is not None else None
+        )
+        if fq_is_none and requested_list is not None and 'factor' in requested_list:
+            # 聚宽 fq=None 时 factor 恒为 1.0；单独用 fq="post" 拉取绝对累计后复权因子，
+            # 价格列仍走 fq=None 保持未复权实价，与 JQDataRpcProvider 口径完全一致。
+            raw_fields = [field for field in requested_list if field != 'factor']
+            factor_kwargs = {
+                **kwargs,
+                'fields': ['factor'],
+                'fq': 'post',
+                'pre_factor_ref_date': None,
+                'prefer_engine': False,
+                'force_no_engine': True,
+            }
+            if not raw_fields:
+                return self._cache.cached_call(
+                    'get_price', factor_kwargs, _fetch_price, result_type='df'
+                )
+            raw_kwargs = {**kwargs, 'fields': raw_fields, 'fq': None}
+            raw_frame = self._cache.cached_call(
+                'get_price', raw_kwargs, _fetch_price, result_type='df'
+            )
+            factor_frame = self._cache.cached_call(
+                'get_price', factor_kwargs, _fetch_price, result_type='df'
+            )
+            return self._merge_raw_with_post_factor(
+                raw_frame, factor_frame, requested_list
+            )
+
         result = self._cache.cached_call('get_price', kwargs, _fetch_price, result_type='df')
         return self._round_price_result(result, security) if fq == 'pre' else result
+
+    @staticmethod
+    def _merge_raw_with_post_factor(
+        raw_frame: pd.DataFrame,
+        factor_frame: pd.DataFrame,
+        requested_fields: List[str],
+    ) -> pd.DataFrame:
+        """合并 fq=None 未复权行情与 fq='post' 绝对累计因子，保持原形状且按键严格对齐。"""
+        if raw_frame is None or raw_frame.empty:
+            return raw_frame
+        if factor_frame is None or factor_frame.empty:
+            raise ValueError("聚宽行情与累计复权因子长度不一致：因子返回为空")
+        frame = raw_frame.copy()
+        if isinstance(frame.columns, pd.MultiIndex):
+            if not isinstance(factor_frame.columns, pd.MultiIndex):
+                raise ValueError("聚宽宽表行情与复权因子列结构不一致")
+            factor_block = factor_frame.xs('factor', axis=1, level=0)
+            if not frame.index.equals(factor_block.index):
+                factor_block = factor_block.reindex(frame.index)
+                if factor_block.isna().any().any():
+                    raise ValueError("聚宽行情与累计复权因子的时间索引不一致")
+            for code in factor_block.columns:
+                frame[('factor', code)] = factor_block[code].to_numpy()
+            return frame
+        if 'time' in frame.columns and 'code' in frame.columns:
+            keys = ['time', 'code']
+            raw_idx = frame.set_index(keys).index
+            fac_idx = factor_frame.set_index(keys).index
+            if not raw_idx.is_unique or not fac_idx.is_unique or len(raw_idx) != len(fac_idx):
+                raise ValueError("聚宽长表行情与累计复权因子的行键不一致")
+            pos = fac_idx.get_indexer(raw_idx)
+            if (pos < 0).any():
+                raise ValueError("聚宽长表行情与累计复权因子的行键不一致")
+            frame['factor'] = factor_frame['factor'].iloc[pos].to_numpy()
+            prefix = [c for c in frame.columns if c not in requested_fields]
+            return frame[prefix + [c for c in requested_fields if c in frame.columns]]
+        if not frame.index.is_unique or not factor_frame.index.is_unique:
+            raise ValueError("聚宽单证券行情与累计复权因子的索引不唯一")
+        pos = factor_frame.index.get_indexer(frame.index)
+        if len(frame.index) != len(factor_frame.index) or (pos < 0).any():
+            raise ValueError("聚宽单证券行情与累计复权因子的行键不一致")
+        frame['factor'] = factor_frame['factor'].iloc[pos].to_numpy()
+        prefix = [c for c in frame.columns if c not in requested_fields]
+        return frame[prefix + [c for c in requested_fields if c in frame.columns]]
 
     def get_security_info(
         self,

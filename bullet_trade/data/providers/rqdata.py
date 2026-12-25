@@ -467,6 +467,34 @@ class RQDataProvider(DataProvider):
             return False
         return False
 
+    @staticmethod
+    def _join_daily_field(
+        base_df: pd.DataFrame, daily_df: pd.DataFrame, column: str
+    ) -> pd.DataFrame:
+        """按 (code, 归一化日期) 把日频列合并到日线或分钟线表，避免分钟时间戳连接落空。"""
+        result = base_df.copy()
+        if result.empty or daily_df.empty or column not in daily_df.columns:
+            return result
+        left = result.reset_index()
+        right = daily_df[[column]].reset_index()
+        left["_day"] = pd.to_datetime(left["time"]).dt.normalize()
+        right["_day"] = pd.to_datetime(right["time"]).dt.normalize()
+        right = right.drop_duplicates(subset=["code", "_day"], keep="last")
+        merged = left.merge(
+            right[["code", "_day", column]],
+            on=["code", "_day"],
+            how="left",
+            suffixes=("", "_daily"),
+        )
+        daily_col = f"{column}_daily"
+        if daily_col in merged.columns:
+            merged[column] = merged[daily_col]
+            merged.drop(columns=[daily_col], inplace=True)
+        merged.drop(columns=["_day"], inplace=True)
+        merged.set_index(["code", "time"], inplace=True)
+        merged.sort_index(inplace=True)
+        return merged
+
     def _merge_extra_fields(
         self,
         rq: Any,
@@ -497,7 +525,7 @@ class RQDataProvider(DataProvider):
                 end_date=end_date,
                 base_index=base_index,
             )
-            result = result.join(factor, how="left")
+            result = self._join_daily_field(result, factor, "factor")
         if "paused" in requested_fields:
             paused = self._fetch_paused_long(
                 rq,
@@ -506,8 +534,9 @@ class RQDataProvider(DataProvider):
                 end_date=end_date,
                 base_index=base_index,
             )
-            result = result.join(paused, how="left")
-            result["paused"] = result["paused"].fillna(False).astype(bool)
+            result = self._join_daily_field(result, paused, "paused")
+            if "paused" in result.columns:
+                result["paused"] = result["paused"].fillna(False).astype(bool)
         if "avg" in requested_fields:
             if "avg" not in result.columns:
                 money = pd.to_numeric(result.get("money", 0.0), errors="coerce")
@@ -615,7 +644,7 @@ class RQDataProvider(DataProvider):
         )
         if factor.empty:
             return df
-        result = df.join(factor, how="left")
+        result = self._join_daily_field(df, factor, "factor")
         result["factor"] = result.groupby(level=0)["factor"].ffill().bfill().fillna(1.0)
         for code in securities:
             try:

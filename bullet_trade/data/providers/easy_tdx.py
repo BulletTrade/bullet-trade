@@ -86,6 +86,7 @@ _PRICE_FIELDS = {
     "low",
     "avg",
     "price",
+    "pre_close",
     "high_limit",
     "low_limit",
 }
@@ -1050,17 +1051,20 @@ class EasyTdxProvider(DataProvider):
             if not factor.attrs.get("origin_complete", True):
                 raise RuntimeError("easy_tdx 后复权原点之前的事件缺少历史价格，无法验证")
             factor_ref = float(factor.attrs["origin_factor"])
-        ratio = (
-            aligned / factor_ref if mode in {"pre", "post"} else pd.Series(1.0, index=result.index)
-        )
-        for field in _PRICE_FIELDS:
-            if field in result.columns:
-                result[field] = pd.to_numeric(result[field], errors="coerce") * ratio
-                if price_decimals is not None:
-                    result[field] = result[field].round(price_decimals)
-        if mode in {"pre", "post"} and "volume" in result:
-            result["volume"] = np.round(pd.to_numeric(result["volume"]) / ratio)
-        result["factor"] = ratio
+        if mode in {"pre", "post"}:
+            ratio = aligned / factor_ref
+            for field in _PRICE_FIELDS:
+                if field in result.columns:
+                    result[field] = pd.to_numeric(result[field], errors="coerce") * ratio
+                    if price_decimals is not None:
+                        result[field] = result[field].round(price_decimals)
+            if "volume" in result:
+                result["volume"] = np.round(pd.to_numeric(result["volume"]) / ratio)
+            result["factor"] = ratio
+        else:
+            # 未复权模式显式请求 factor 时返回基于事件派生的累计后复权因子（单调递增），价格保持实价。
+            origin_factor = float(factor.attrs.get("origin_factor") or 1.0)
+            result["factor"] = aligned / origin_factor
         return result
 
     def _assemble_price_result(

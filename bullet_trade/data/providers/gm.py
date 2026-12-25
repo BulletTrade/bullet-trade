@@ -471,13 +471,18 @@ class GmDataProvider(DataProvider):
             frame["money"] = np.trunc(frame.money)
         mode = None if fq == "none" else fq
         anchor = _timestamp(pre_factor_ref_date).date()
-        factors = self._factor(security, frame, mode, anchor)
+        price_factors = self._factor(security, frame, mode, anchor)
         if mode:
             frame.loc[:, PRICE_FIELDS] = np.round(
-                frame[PRICE_FIELDS].to_numpy() * factors.to_numpy()[:, None], decimals
+                frame[PRICE_FIELDS].to_numpy() * price_factors.to_numpy()[:, None], decimals
             )
-            frame["volume"] = np.round(frame.volume / factors)
-        frame["factor"] = factors
+            frame["volume"] = np.round(frame.volume / price_factors)
+            frame["factor"] = price_factors
+        elif "factor" in wanted:
+            # 未复权模式显式请求 factor 时返回 GM 真实累计后复权因子（指数恒为 1.0），价格保持未复权实价。
+            frame["factor"] = self._factor(security, frame, "post", anchor)
+        else:
+            frame["factor"] = price_factors
         if {"pre_close", "high_limit", "low_limit"} & set(wanted):
             status = self._daily_status(symbol, start, end)
             for dest, source in [
@@ -496,7 +501,7 @@ class GmDataProvider(DataProvider):
                 )
                 if not np.isfinite(values).all():
                     raise GmDataError("GM 历史状态含无效价格")
-                frame[dest] = np.round(values * frame.factor.to_numpy(), decimals)
+                frame[dest] = np.round(values * price_factors.to_numpy(), decimals)
             if minutes and "pre_close" in wanted:
                 previous = self._query(
                     "history_n",
@@ -512,7 +517,7 @@ class GmDataProvider(DataProvider):
                 values = frame.close.shift()
                 if not before.empty and before.index[-1].date() == frame.index[0].date():
                     values.iloc[0] = round(
-                        float(before.close.iloc[-1]) * frame.factor.iloc[0], decimals
+                        float(before.close.iloc[-1]) * price_factors.iloc[0], decimals
                     )
                 else:
                     values.iloc[0] = frame.pre_close.iloc[0]

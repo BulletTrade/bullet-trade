@@ -322,13 +322,19 @@ class TushareProvider(DataProvider):
         if skip_paused and "is_paused" in df.columns:
             df = df[df["is_paused"] == 0]
 
-        if asset == "E" and fq in ("pre", "post"):
+        if asset in ("E", "FD") and fq in ("pre", "post"):
             df = self._apply_adjustment(
                 security=security,
                 df=df,
                 fq=fq,
                 pre_factor_ref_date=pre_factor_ref_date,
+                asset=asset,
             )
+        elif (fq is None or str(fq).lower() in ("", "none")) and fields and "factor" in fields:
+            if asset == "I":
+                df["factor"] = 1.0
+            elif asset in ("E", "FD"):
+                df = self._attach_raw_cumulative_factor(security=security, df=df, asset=asset)
 
         if count:
             df = df.tail(count)
@@ -336,16 +342,49 @@ class TushareProvider(DataProvider):
         df = self._apply_fields(df, fields)
         return df
 
+    def _attach_raw_cumulative_factor(
+        self,
+        security: str,
+        df: pd.DataFrame,
+        asset: str = "E",
+    ) -> pd.DataFrame:
+        """在 fq=None 且显式请求 factor 时附加真实累计后复权因子，不缩放价格；缺因子保持 NaN。"""
+        if df.empty:
+            return df
+        start_dt = df.index.min()
+        end_dt = df.index.max()
+        factor_df = (
+            self._fetch_fund_adj_factor(security, start_dt, end_dt)
+            if asset == "FD"
+            else self._fetch_adj_factor(security, start_dt, end_dt)
+        )
+        merged = df.copy()
+        if factor_df is None or factor_df.empty or "adj_factor" not in factor_df.columns:
+            merged["factor"] = float("nan")
+            return merged
+        factor_series = factor_df.copy()
+        factor_series.index = pd.to_datetime(factor_series["trade_date"]).dt.normalize()
+        factor_series = factor_series[~factor_series.index.duplicated(keep="last")].sort_index()
+        merged["_factor_date"] = pd.to_datetime(merged.index).normalize()
+        merged = merged.join(factor_series["adj_factor"], on="_factor_date", how="left")
+        merged["factor"] = pd.to_numeric(merged["adj_factor"], errors="coerce")
+        merged.drop(columns=["adj_factor", "_factor_date"], inplace=True, errors="ignore")
+        return merged
+
     def _apply_adjustment(
         self,
         security: str,
         df: pd.DataFrame,
         fq: str,
         pre_factor_ref_date: Optional[Union[str, datetime]],
+        asset: str = "E",
     ) -> pd.DataFrame:
         start_dt = df.index.min()
         end_dt = df.index.max()
-        factor_df = self._fetch_adj_factor(security, start_dt, end_dt)
+        if asset == "FD":
+            factor_df = self._fetch_fund_adj_factor(security, start_dt, end_dt)
+        else:
+            factor_df = self._fetch_adj_factor(security, start_dt, end_dt)
         if factor_df.empty or "adj_factor" not in factor_df.columns:
             fallback = self._build_adjusted_from_events(
                 security=security,
@@ -355,7 +394,9 @@ class TushareProvider(DataProvider):
             )
             return fallback if not fallback.empty else df
 
+        factor_df = factor_df.copy()
         factor_df.index = pd.to_datetime(factor_df["trade_date"]).dt.normalize()
+        factor_df = factor_df[~factor_df.index.duplicated(keep="last")].sort_index()
         merged = df.copy()
         merged["_factor_date"] = pd.to_datetime(merged.index).normalize()
         merged = merged.join(factor_df["adj_factor"], on="_factor_date", how="left")
@@ -375,19 +416,23 @@ class TushareProvider(DataProvider):
             if ref_dt in factor_df.index:
                 ref_factor = factor_df.loc[ref_dt, "adj_factor"]
             else:
-                extra_df = self._fetch_adj_factor(security, ref_dt, ref_dt)
+                extra_df = (
+                    self._fetch_fund_adj_factor(security, ref_dt, ref_dt)
+                    if asset == "FD"
+                    else self._fetch_adj_factor(security, ref_dt, ref_dt)
+                )
                 if not extra_df.empty and "adj_factor" in extra_df.columns:
                     ref_factor = extra_df["adj_factor"].iloc[-1]
         if ref_factor is None or (isinstance(ref_factor, float) and pd.isna(ref_factor)):
             ref_factor = merged["adj_factor"].iloc[-1] if fq == "pre" else merged["adj_factor"].iloc[0]
-        if fq == "pre":
-            ratio = merged["adj_factor"] / ref_factor
-        else:
-            ratio = ref_factor / merged["adj_factor"]
+        # Tushare adj_factor/fund_adj 均为单调递增累计后复权因子：
+        # pre 以参考日(末日)为基准使历史价缩小，post 以起始原点为基准使后期价放大，两者均为 adj_factor / ref_factor。
+        ratio = merged["adj_factor"] / ref_factor
 
-        for col in ["open", "high", "low", "close"]:
+        for col in ["open", "high", "low", "close", "pre_close", "high_limit", "low_limit"]:
             if col in merged.columns:
                 merged[col] = merged[col] * ratio
+        merged["factor"] = ratio
 
         merged.drop(columns=["adj_factor", "_factor_date"], inplace=True, errors="ignore")
         return merged
@@ -536,6 +581,38 @@ class TushareProvider(DataProvider):
         except Exception:
             return None
         return None
+
+    def _fetch_fund_adj_factor(self, security: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
+        """读取 Tushare 场内基金/ETF 累计复权因子（pro.fund_adj）；接口不可用时返回空表以回退事件复权。"""
+        key = ("fund_factor", self._to_ts_code(security))
+        request = (start_dt.strftime("%Y%m%d"), end_dt.strftime("%Y%m%d"))
+        hit, cached = self._adjustment_cache.get(key, request)
+        if hit:
+            return cached
+        kwargs = {
+            "security": security,
+            "start_date": start_dt.strftime("%Y%m%d"),
+            "end_date": end_dt.strftime("%Y%m%d"),
+        }
+
+        def _fetch(kw: Dict[str, Any]) -> pd.DataFrame:
+            pro = self._ensure_client()
+            getter = getattr(pro, "fund_adj", None)
+            if not callable(getter):
+                return pd.DataFrame()
+            ts_code = self._to_ts_code(kw["security"])
+            return getter(
+                ts_code=ts_code,
+                start_date=kw["start_date"],
+                end_date=kw["end_date"],
+            )
+
+        result = self._cache.cached_call("fund_adj", kwargs, _fetch, result_type="df")
+        if isinstance(result, pd.DataFrame) and (
+            result.empty or {"trade_date", "adj_factor"}.issubset(result.columns)
+        ):
+            self._adjustment_cache.put(key, result, request)
+        return result if isinstance(result, pd.DataFrame) else pd.DataFrame()
 
     def _fetch_adj_factor(self, security: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
         """输入证券与日期区间，返回因子副本；当日同区间复用，SDK异常不写缓存。"""
@@ -852,9 +929,8 @@ class TushareProvider(DataProvider):
                     return False
                 return True
 
-            # 判断证券类型：基金/ETF代码通常以5开头（如511880），股票为6位数字
-            code_only = sec_jq.split(".")[0] if "." in sec_jq else sec_jq
-            is_fund = code_only.startswith("5") and len(code_only) == 6
+            # 判断证券类型：覆盖沪市 5xxxxx 及深市 15/16/18xxxx 场内基金/ETF
+            is_fund = self._infer_asset(sec_jq) == "FD"
 
             events: List[Dict[str, Any]] = []
 
